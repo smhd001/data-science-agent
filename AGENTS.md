@@ -6,13 +6,15 @@ yourself. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags 
 and choices.
 
 ## Choosing what to try
-- Ideas are cheap: log several at once with `ideas`, one testable change per line, on the right axis.
+- Ideas are cheap: log several at once with `ideas`, one testable change per line, on the right axis (data, model,
+  target/loss, tuning, ensemble, postprocess, validation). Transforming predictions after training is `postprocess`.
   The CLI shows similar questions; don't duplicate them.
-- Draft before refining: test at least three model families before tuning any. Promotion enforces it.
-- Prefer the axis touched least recently. When `status` lists retest candidates, reconsider them —
-  conditions have changed since they lost.
-- When progress stalls, look outside your own knowledge: search how others solved similar problems,
-  and log what you find with its source.
+- Draft before refining: run at least three different model configs (`model=…`) besides the baseline before the
+  first promotion. Promotion enforces it.
+- Prefer the axis touched least recently.
+- When `new E` reports a stall, run an outside review: `brief` prints the material (best recipe, recent verdicts,
+  rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
+  `ideas --origin review`, one citing a URL, arXiv id or DOI.
 - Act on findings. A validity finding or a data verdict should become a question on the axis it implies.
 
 ## Judging results
@@ -59,7 +61,7 @@ next open question — keep going while time remains and the frontier has candid
 ## Commands
 | | |
 | --- | --- |
-| `status [--full]`, `show ID`, `search terms`, `report` | read |
+| `status [--full]`, `show ID`, `search terms`, `report`, `brief` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-… --script` | run (stdin script) |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |

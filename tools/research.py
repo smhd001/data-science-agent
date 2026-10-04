@@ -56,6 +56,12 @@ def compose(overrides):
     with initialize_config_dir(version_base=None, config_dir=str(ROOT / "configs")):
         return _compose("config", overrides=list(overrides))
 
+def default_choice(group: str):
+    """The config group chosen in configs/config.yaml's defaults, e.g. default_choice("model") -> "constant"."""
+    import yaml
+    defaults = (yaml.safe_load((ROOT / "configs" / "config.yaml").read_text()) or {}).get("defaults", [])
+    return next((d[group] for d in defaults if isinstance(d, dict) and group in d), None)
+
 def protocol_path(pid) -> Path:
     return ROOT / "src" / pkg() / "evaluation" / "protocols" / f"{pid}.yaml"
 
@@ -77,7 +83,7 @@ def next_candidate(st):
     order = sorted(AXES, key=lambda a: (fr[a]["last"] or "", fr[a]["tested"]))
     for a in order:
         if fr[a]["open"]:
-            q = st.questions[fr[a]["open"][0]]; return f"{q['id']} ({a}) {q['text'][:70]}"
+            q = st.questions[fr[a]["open"][-1]]; return f"{q['id']} ({a}) {q['text'][:70]}"
     return None
 
 def public_of(st, vid):
@@ -171,21 +177,15 @@ def cmd_new(a):
         return
     q = st.questions.get(a.question) or fail(f"unknown question {a.question}")
     if a.compare and a.compare not in st.solutions: fail(f"unknown solution {a.compare}")
-    # the stagnation gate lives exactly where the next experiment is chosen
-    k = project().get("stagnation_k", 6); streak = st.stalled_streak()
-    reason = None
-    if len(streak) >= k:
-        axes = {st.questions[e["q"]]["axis"] for e in streak}
-        since = st.last_promotion_t() or ""
-        if not any(x.get("source") and x["t"] > since for x in st.questions.values()):
-            fail(f"{len(streak)} comparisons without a promotion. Add at least one idea with an external "
-                 f"source first (search how others solved similar problems), via `ideas`")
-        if q["axis"] in axes:
-            reason = stdin_text(CAP_SHORT, "a reason", required=False) or fail(
-                f"stalled on {sorted(axes)} for {len(streak)} comparisons. Pick a question on another axis, "
-                f"or give a reason on stdin")
+    # the stall gate lives exactly where the next experiment is chosen
+    streak, began = st.stall(project().get("stagnation_k", 6))
+    if began:
+        fail(f"stalled: {len(streak)} comparisons without a promotion (stall began {began[5:16]}). Run an outside review: "
+             "`python tools/research.py brief` prints the material; hand it to the investigate subagent (critique the "
+             f"approach, search how others solved similar problems), then log at least {rlog.REVIEW_IDEAS} of its ideas with "
+             "`ideas --origin review`, one citing a URL, arXiv id or DOI")
     eid = new_id("E")
-    append("experiment", eid, q=q["id"], compare=a.compare, stagnation_reason=reason)
+    append("experiment", eid, q=q["id"], compare=a.compare)
     print(f"{eid} tests {q['id']} [{q['axis']}]" + (f", compared against {a.compare}" if a.compare else " (exploratory)"))
     for r in related(st, q["text"], exclude={q["id"]}, n=3): print("  related: " + fmt_q(st, r))
 
@@ -299,6 +299,7 @@ def cmd_run(a):
         cmd = [sys.executable, str(rdir / "script.py")]; shown = f"python script.py  (saved in {rid})"
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
+    model = None if a.script else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
     env = {**os.environ, "RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
            **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir)} if base else {})}
     t0 = time.time()
@@ -307,7 +308,7 @@ def cmd_run(a):
         append("run_start", rid, e=e["id"], command=shown, overrides=overrides,
                code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
                protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash,
-               host=socket.gethostname(), pid=proc.pid, **({"base": base["id"]} if base else {}))
+               host=socket.gethostname(), pid=proc.pid, model=model, **({"base": base["id"]} if base else {}))
         rc = proc.wait()
     if base:
         m = score_base_run(rdir, bdir, proto) if rc == 0 else {}
@@ -338,6 +339,11 @@ def cmd_close(a):
     append("verdict", None, q=e["q"], value=a.verdict, evidence=[r["id"] for r in runs], reason=reason, e=e["id"])
     append("close", e["id"])
     print(f"{e['id']} closed; {e['q']} -> {a.verdict}")
+    axis = st.questions[e["q"]]["axis"]
+    if runs and all(r.get("base") for r in runs) and axis != "postprocess":
+        qev = next(x["id"] for x in st.events if x["type"] == "question" and x["ref"] == e["q"])
+        print(f"  note: {e['id']} only post-processed predictions (--base) but {e['q']} is on `{axis}`; "
+              f"if `postprocess` fits, relabel it: amend {qev} --set axis=postprocess")
     if a.changed:
         if not runs: fail("no succeeded run to build a solution from")
         # scores from different protocols are not comparable: mint from the primary protocol's runs if any,
@@ -373,7 +379,7 @@ def cmd_promote(a):
     if live:                                             # the first promotion is the root baseline
         if not e.get("compare"): fail(f"{e['id']} declared no comparison before its runs; exploratory results cannot promote")
         if len(live) == 1 and len(st.model_drafts()) < 3:
-            fail(f"draft at least 3 model families before refining: {len(st.model_drafts())} model questions tested")
+            fail(f"draft at least 3 model families before refining: ran {sorted(st.model_drafts()) or 'none'} besides the baseline")
         c = st.solutions[e["compare"]]
         p = project(); policy = p.get("promotion_judge")
         if policy not in JUDGES: fail(f"set promotion_judge in research/project.md to one of {', '.join(JUDGES)}")
@@ -500,10 +506,9 @@ def cmd_status(a):
     print("frontier    " + "  ".join(f"{ax} {len(f['open'])}/{f['tested']}" for ax, f in fr.items()) + "   (open/tested)")
     nxt = next_candidate(st)
     if nxt: print(f"next open   {nxt}")
-    rt = st.retest_candidates()
-    if rt: print(f"retest      {', '.join(rt)}")
-    k = p.get("stagnation_k", 6); s = st.stalled_streak()
-    print(f"stagnation  {len(s)}/{k} comparisons since the last promotion" + ("  -> gate active on `new E`" if len(s) >= k else ""))
+    k = p.get("stagnation_k", 6); streak, began = st.stall(k)
+    print(f"stagnation  {len(streak)}/{k} comparisons since the last promotion or review"
+          + ("  -> stalled: run `brief` and an outside review (see `new E`)" if began else ""))
     if st.submissions: print(f"agreement   {agreement_line(st)}")
     if c.get("submission_quota"):
         used = len(st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False)))
@@ -549,6 +554,45 @@ def cmd_search(a):
     st = derive()
     for q in related(st, " ".join(a.terms), n=10):
         if not a.axis or q["axis"] == a.axis: print(fmt_q(st, q))
+
+def cmd_brief(a):
+    """Material for an outside review of the search; hand it to the investigate subagent."""
+    import collections
+    st = derive(); p = project(); b = st.best(); streak, began = st.stall(p.get("stagnation_k", 6))
+    out = ["# Review brief", "",
+           "You are reviewing a machine-learning contest search with fresh eyes. Critique the current approach: what does "
+           "it assume, what has not been tried, which rejected ideas deserve another look. Then search how others solved "
+           "similar problems. Return new ideas, one per line, as `axis | question | source` (axis one of "
+           + ", ".join(AXES) + "); give a URL, arXiv id or DOI as the source of any idea from outside.", ""]
+    pm = ROOT / "research" / "project.md"; text = pm.read_text() if pm.exists() else ""
+    out += ["## Task", (text.split("---", 2)[2] if text.count("---") >= 2 else text).strip()[:1500], "", "## Best"]
+    if b:
+        v = st.solutions[b]; q = st.questions[st.experiments[v["e"]]["q"]]; pub = public_of(st, b)
+        out.append(f"{b}: local {v['score']:.5f} under {v['protocol']}" + (f", public {pub}" if pub is not None else "")
+                   + f"; from {q['id']} [{q['axis']}] {q['text']}")
+        chain, r = [], st.runs.get(v["run"])
+        while r: chain.append(f"{r['id']}: {r['command']}"); r = st.runs.get(r.get("base"))
+        out.append("recipe: " + "  <-  ".join(chain))
+    else:
+        out.append("none yet")
+    out += ["", "## Judge", f"promotion_judge {p.get('promotion_judge')}, primary protocol {p.get('primary_protocol')}, "
+            f"noise local {p.get('local_noise') or 0} / public {p.get('contest', {}).get('public_noise')}", "", "## Search so far"]
+    out.append("  ".join(f"{ax} {len(f['open'])} open / {f['tested']} tested" for ax, f in st.frontier().items()))
+    if began:
+        axes = collections.Counter(st.questions[e["q"]]["axis"] for e in streak)
+        out.append(f"stalled since {began[5:16]}: {len(streak)} comparisons without a promotion, on "
+                   + ", ".join(f"{ax} {n}" for ax, n in axes.most_common()))
+    out += ["", "## Recent verdicts (newest last)"]
+    for v in [e for e in st.events if e["type"] == "verdict" and e["q"] in st.questions][-15:]:
+        q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}")
+    out += ["", "## Rejected ideas whose conditions changed since"]
+    for qid in st.retest_candidates() or []:
+        q = st.questions[qid]; v = q["verdicts"][-1]
+        out.append(f"- {qid} [{q['axis']}] {q['text'][:110]} (rejected {v['t'][:10]}: {v.get('reason', '')[:120]})")
+    if not st.retest_candidates(): out.append("none")
+    out += ["", "## Open questions (newest first)"]
+    out += [f"- {q['id']} [{q['axis']}] {q['text'][:110]}" for q in [q for q in st.questions.values() if not q["verdicts"]][-10:][::-1]] or ["none"]
+    print("\n".join(out))
 
 def cmd_report(a):
     st = derive(); b = st.best()
@@ -596,7 +640,7 @@ def cmd_selftest(a):
 def main():
     ap = argparse.ArgumentParser(prog="research.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    x = sp.add_parser("ideas"); x.add_argument("--origin", default="agent", choices=["agent", "user"])
+    x = sp.add_parser("ideas"); x.add_argument("--origin", default="agent", choices=["agent", "user", "review"])
     x = sp.add_parser("new"); x.add_argument("kind", choices=["A", "E"]); x.add_argument("question", nargs="?")
     x.add_argument("--compare"); x.add_argument("--until"); x.add_argument("--budget", default="target", choices=["target", "cap"])
     x.add_argument("--submissions", type=int, default=0)
@@ -618,7 +662,7 @@ def main():
     x = sp.add_parser("status"); x.add_argument("--full", action="store_true")
     x = sp.add_parser("show"); x.add_argument("id")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
-    sp.add_parser("report"); sp.add_parser("reconcile"); sp.add_parser("selftest")
+    sp.add_parser("report"); sp.add_parser("brief"); sp.add_parser("reconcile"); sp.add_parser("selftest")
     argv = sys.argv[1:]                 # options may follow the ID; only what comes after -- is a config override
     argv, extra = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     a = ap.parse_args(argv)

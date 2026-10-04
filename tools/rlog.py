@@ -5,7 +5,7 @@ agent or user sees -- best solution, frontier, quota, time left -- is derived he
 """
 from __future__ import annotations
 
-import hashlib, json, os, platform, random, sys
+import hashlib, json, os, platform, random, re, sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "research" / "log.jsonl"
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"          # no 0 O 1 I L U
-AXES = ["data", "model", "target/loss", "tuning", "ensemble", "validation"]
+AXES = ["data", "model", "target/loss", "tuning", "ensemble", "postprocess", "validation"]
+REVIEW_IDEAS = 4                                      # ideas an outside review must log to lift a stall
+CITATION = re.compile(r"https?://\S+|arxiv(?:\.org/abs/|:\s?)\d{4}\.\d{4,5}|\b10\.\d{4,9}/\S+", re.I)
 VERDICTS = ["supported", "unsupported", "mixed", "skip"]
 PROTECTED = {"metrics", "score"}                      # amend can never change these
 
@@ -138,27 +140,41 @@ class State:
                 a["open"].append(q["id"])
         return out
 
-    def stalled_streak(self):
-        """Closed experiments with a declared comparison since the last promotion."""
+    def stall(self, k: int):
+        """(streak, began). streak = compared experiments closed since the later of the last promotion and the last
+        outside review that lifted a stall; began = when the current stall started (None if not stalled). A stall is
+        lifted by >= REVIEW_IDEAS ideas logged with origin `review` after it began, at least one citing a URL, arXiv id or DOI."""
         live = [p for p in self.promotions if not p.get("retracted")]
-        if len(live) <= 1: return []          # draft phase: the draft rule governs, not stagnation
-        since = self.last_promotion_t() or ""
-        return [e for e in self.experiments.values()
-                if e.get("closed") and e.get("compare") and e["closed"] > since]
+        if len(live) <= 1: return [], None          # draft phase: the draft rule governs, not stagnation
+        closed = sorted((e for e in self.experiments.values() if e.get("closed") and e.get("compare")), key=lambda e: e["closed_i"])
+        reviews = sorted((q for q in self.questions.values() if q.get("origin") == "review"), key=lambda q: q["_i"])
+        since = live[-1]["_i"]
+        while True:
+            streak = [e for e in closed if e["closed_i"] > since]
+            if len(streak) < k: return streak, None
+            began = streak[k - 1]; n = 0; cited = False; lifted = None
+            for q in (q for q in reviews if q["_i"] > began["closed_i"]):
+                n += 1; cited = cited or bool(CITATION.search(q.get("source") or ""))
+                if n >= REVIEW_IDEAS and cited: lifted = q["_i"]; break
+            if lifted is None: return streak, began["closed"]
+            since = lifted
 
     def retest_candidates(self):
+        """Rejected ideas whose verdict predates a promotion on another axis (parameter axes excluded)."""
         live = [p for p in self.promotions if not p.get("retracted")]
         out = []
         for q in self.questions.values():
             v = q["verdicts"][-1] if q["verdicts"] else None
-            if not v or v["value"] != "unsupported" or q["axis"] == "tuning": continue
-            if any(p["t"] > v["t"] and p.get("axis") not in (None, q["axis"]) for p in live):
+            if not v or v["value"] != "unsupported" or q["axis"] in ("tuning", "postprocess"): continue
+            if any(p["_i"] > v["_i"] and p.get("axis") not in (None, q["axis"]) for p in live):
                 out.append(q["id"])
         return out
 
     def model_drafts(self):
-        return {e["q"] for e in self.experiments.values()
-                if e.get("closed") and self.questions[e["q"]]["axis"] == "model"}
+        """Model configs actually run (succeeded runs that name one), excluding the root baseline's."""
+        live = [p for p in self.promotions if not p.get("retracted")]
+        root = self.runs.get(self.solutions[live[0]["v"]]["run"], {}).get("model") if live and live[0]["v"] in self.solutions else None
+        return {r["model"] for r in self.runs.values() if r.get("status") == "succeeded" and r.get("model")} - {root}
 
     # ---------------- contest ----------------
     def quota_used(self, window_h: float, count_failed: bool):
@@ -178,8 +194,8 @@ def derive() -> State:
                 {k: v for k, v in (e.get("set") or {}).items() if k not in PROTECTED})
         elif e["type"] == "invalidate":
             st.invalid[e["ref"]] = e
-    for e in events:
-        e = {**e, **patches.get(e["id"], {})}
+    for i, e in enumerate(events):
+        e = {**e, **patches.get(e["id"], {}), "_i": i}      # _i: position in the log; timestamps are whole seconds
         t, ref = e["type"], e.get("ref")
         if t == "assign":
             st.assignments[ref] = {**e, "id": ref}
@@ -196,7 +212,7 @@ def derive() -> State:
             st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env")})
             st.runs[ref]["ended"] = e["t"]
         elif t == "close" and ref in st.experiments:
-            st.experiments[ref]["closed"] = e["t"]
+            st.experiments[ref]["closed"] = e["t"]; st.experiments[ref]["closed_i"] = i
         elif t == "solution":
             st.solutions[ref] = {**e, "id": ref, "submissions": [], "public": []}
         elif t == "promote":

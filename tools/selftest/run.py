@@ -148,6 +148,10 @@ def main():
     _, vl, out = experiment(ql, ["model=linear"], "supported")
     rc, out = rs("promote", vl, stdin="Linear beats constant.")
     check("promotion refused before 3 model drafts", rc != 0 and "draft" in out, out)
+    experiment(ql, ["model=linear", "+model.alpha=10"], "mixed")
+    rc, out = rs("promote", vl, stdin="Linear beats constant.")
+    check("draft rule counts model configs run: a variant and the root baseline don't count",
+          rc != 0 and "['linear']" in out and "constant" not in out, out)
     _, vh, out = experiment(qh, ["model=hgb"], "supported")
     _, vk, out = experiment(qk, ["model=knn"], "unsupported")
     rc, out = rs("promote", vh, stdin="Boosted trees beat the baseline.")
@@ -158,18 +162,28 @@ def main():
     rc, out = rs("promote", vx, stdin="Try it.")
     check("exploratory (no declared comparison) cannot promote", rc != 0 and "comparison" in out, out)
 
-    # --- stagnation gate on `new E`
+    # --- stall review on `new E`: lifted by an outside review, after which the count restarts
     experiment(qt1, ["model=hgb", "model.max_iter=20"], "unsupported", compare=vh, changed=False)
     experiment(qt2, ["model=hgb", "model.max_iter=10"], "unsupported", compare=vh, changed=False)
-    rc, out = rs("ideas", stdin="tuning | Tiny learning rate\n"); qt3 = ids(out, "Q")[0]
-    rc, out = rs("new", "E", qt3, "--compare", vh)
-    check("stalled: refuses without an externally sourced idea", rc != 0 and "external" in out, out)
-    rs("ideas", stdin="ensemble | Average boosted trees and kNN | https://example.org/writeup\n")
-    rc, out = rs("new", "E", qt3, "--compare", vh)
-    check("stalled: refuses another experiment on a stalled axis", rc != 0 and "stalled" in out, out)
     rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: allows a different axis", rc == 0, out)
+    check("stalled: `new E` refuses until an outside review", rc != 0 and "brief" in out, out)
+    rc, out = rs("brief")
+    check("brief renders the review material", rc == 0 and vh in out and "## Recent verdicts" in out, out)
+    rs("ideas", "--origin", "review", stdin="model | Try a random forest | intuition\n"
+                                            "ensemble | Average boosted trees and kNN | own analysis\n")
+    rc, out = rs("new", "E", qtrend, "--compare", vh)
+    check("stalled: review ideas without a citation are not enough", rc != 0 and "brief" in out, out)
+    rs("ideas", "--origin", "review", stdin="target/loss | Use an absolute-error loss for the shifted scale | https://example.org/writeup\n")
+    rc, out = rs("new", "E", qtrend, "--compare", vh)
+    check("stalled: three review ideas are not enough", rc != 0 and "brief" in out, out)
+    rs("ideas", "--origin", "review", stdin="data | Add a recency weight | own analysis\n")
+    rc, out = rs("new", "E", qtrend, "--compare", vh)
+    check("stalled: four review ideas, one cited, lift the gate", rc == 0, out)
     etr = ids(out, "E")[0]
+    rc, st = rs("status"); check("the stall count restarts after the review", "stagnation  0/2" in st, st)
+    rs("ideas", stdin="data | Older data idea\n"); rs("ideas", stdin="data | Newer data idea\n")
+    rc, st = rs("status"); nxt = next((l for l in st.splitlines() if l.startswith("next open")), "")
+    check("next open prefers the newest question", "Newer data idea" in nxt, st)
 
     # --- a win on another axis revives the approach-level loser (kNN), not tuning
     rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
@@ -184,10 +198,11 @@ def main():
     setting("primary_protocol", "proto-001")
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
     promoted = rc == 0; check("target/loss win promotes", promoted, out)
-    rc, st = rs("status")
-    retest_line = next((l for l in st.splitlines() if l.startswith("retest")), "")
-    check("retest candidates show the kNN loser", promoted and qk in retest_line, st)
-    check("retest candidates exclude tuning", qt1 not in retest_line and qt2 not in retest_line, st)
+    rc, out = rs("brief")
+    retest = out.split("## Rejected ideas whose conditions changed since")[-1].split("\n## ")[0]
+    check("brief lists the kNN loser for a retest", promoted and qk in retest, out)
+    check("brief's retest list excludes tuning", qt1 not in retest and qt2 not in retest, out)
+    rc, st = rs("status"); check("status no longer carries a retest line", not any(l.startswith("retest") for l in st.splitlines()), st)
 
     # --- submission and quota
     best = vt if promoted else vh
@@ -222,7 +237,8 @@ def main():
           rc == 0 and "public-only" not in out and score_in(out) not in (None, round(score_in(rs("show", best)[1]), 5)), out)
 
     # --- promotion_judge decides which evidence promotes: local | public_when_scored | both
-    vp = ids(rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1], "V")[0]
+    out = rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1]; vp = ids(out, "V")[0]
+    check("close suggests `postprocess` for an experiment that only post-processed", "axis=postprocess" in out, out)
     vq = ids(rs("close", ep2, "--verdict", "unsupported", "--changed", stdin="Local got worse.")[1], "V")[0]
     rs("submit", vp); rs("score", vp, "--public", "61.0")            # best scored 62.5; lower is better
     rs("submit", vq); rs("score", vq, "--public", "61.5")
@@ -260,7 +276,7 @@ def main():
     check("a run's score cannot be amended", rc != 0 and "cannot be amended" in out, out)
     before = len([l for l in log.read_text().splitlines() if l.strip()])
     with open(log, "ab") as fh: fh.write(b'\n{"id":"ev-TORN","t":"2')          # a write torn by a crash
-    rc, out = rs("verdict", qt3, "--value", "skip", stdin="Not worth it now.")
+    rc, out = rs("verdict", qt1, "--value", "skip", stdin="Not worth it now.")
     lines = [l for l in log.read_text().splitlines() if l.strip()]
     check("a torn line loses only itself", rc == 0 and len(lines) == before + 2 and '"skip"' in lines[-1], out)
     rc, st = rs("status"); check("status reports the unreadable line", "1 unreadable" in st, st)
