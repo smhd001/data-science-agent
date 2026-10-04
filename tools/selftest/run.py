@@ -42,6 +42,20 @@ def main():
         ---
         Synthetic self-test contest.
         """))
+    # the project's own configs point at its contest code; the synthetic contest needs the generic ones
+    pkg = pkgdir.name
+    for rel, text in {
+        "config.yaml": "defaults:\n  - data: default\n  - model: constant\n  - features: tabular\n  - _self_\n"
+                       "protocol: proto-001\nexclude: []\n",
+        "data/default.yaml": "train: data/raw/train.csv\ntest: data/raw/test.csv\nsample_submission: data/raw/sample_submission.csv\n"
+                             "id: id\ntarget: y\nfiles: [train.csv, test.csv, sample_submission.csv]\nprepare: null\n",
+        "features/tabular.yaml": f"_target_: {pkg}.data.features.TabularFeatures\n_partial_: true\n",
+        "model/constant.yaml": f"_target_: {pkg}.models.sk.build\nkind: constant\n",
+        "model/linear.yaml": f"_target_: {pkg}.models.sk.build\nkind: linear\n",
+        "model/hgb.yaml": f"_target_: {pkg}.models.sk.build\nkind: hgb\nmax_iter: 200\n",
+        "model/knn.yaml": f"_target_: {pkg}.models.sk.build\nkind: knn\nn_neighbors: 25\n",
+    }.items():
+        p = repo / "configs" / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
 
     def rs(*args, stdin=""):
         p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=repo, input=stdin, capture_output=True, text=True)
@@ -70,8 +84,14 @@ def main():
     q = ids(out, "Q"); check("six ideas logged in one call", rc == 0 and len(q) == 6, out)
     qc, ql, qh, qk, qt1, qt2 = q
 
-    # --- baseline: first run triggers the validity check
+    # --- runs need a passing selftest of the current tools/ (this copy records one, as `selftest` does on a pass)
     rc, out = rs("new", "E", qc); e0 = ids(out, "E")[0]
+    rc, out = rs("run", e0, "--", "model=constant")
+    check("`run` refuses before a passing selftest is recorded", rc != 0 and "selftest" in out, out)
+    subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'tools'); import rlog; "
+                    "rlog.append('selftest', None, tools=rlog.tools_hash())"], cwd=repo, check=True)
+
+    # --- baseline: first run triggers the validity check
     rc, out = rs("run", e0, "--", "model=constant")
     check("baseline run succeeds", rc == 0, out)
     check("validity check ran on first use", "validity check" in out, out)
@@ -79,13 +99,23 @@ def main():
     check("finds the vocabulary reset (sev -> data question)", "`sev`" in st and "[data]" in st, st)
     check("finds the trend (created -> target/loss question)", "`created`" in st and "[target/loss]" in st, st)
     check("does not flag the split key as a broken feature", "Drop or re-encode `created`" not in st, st)
-    qtrend = next(l.split()[0] for l in st.splitlines() if "`created`" in l and "target/loss" in l)
+    qtrend = next((l.split()[0] for l in st.splitlines() if "`created`" in l and "target/loss" in l), None)
+    if qtrend is None:      # keep going so later checks still report; the trend check above already failed
+        qtrend = ids(rs("ideas", stdin="target/loss | Model the trend in created\n")[1], "Q")[0]
 
     # --- a dirty working tree blocks runs
     f = pkgdir / "models" / "sk.py"; f.write_text(f.read_text() + "\n# dirty\n")
     rc, out = rs("run", e0, "--", "model=constant")
     check("dirty src/ blocks `run`", rc != 0 and "uncommitted" in out, out)
     git("checkout", "--", str(f))
+
+    # --- changed framework code blocks runs until the selftest passes again
+    tf = repo / "tools" / "rlog.py"; original = tf.read_text(); tf.write_text(original + "\n# changed\n")
+    rc, out = rs("run", e0, "--", "model=constant")
+    check("changed tools/ blocks `run` until the selftest passes", rc != 0 and "selftest" in out, out)
+    rc, st = rs("status"); check("status says the selftest is needed", "selftest" in st, st)
+    tf.write_text(original)
+    rc, st = rs("status"); check("restored tools/ matches the passing selftest again", "selftest" not in st, st)
 
     rc, out = rs("close", e0, "--verdict", "supported", "--changed", stdin="Baseline established.")
     v0 = ids(out, "V")[0]; check("closing mints a solution", bool(v0), out)

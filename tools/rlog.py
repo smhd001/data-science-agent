@@ -42,6 +42,10 @@ def hash_tree(*dirs: Path) -> str:
                 h.update(str(f.relative_to(ROOT)).encode()); h.update(f.read_bytes())
     return h.hexdigest()[:12]
 
+def tools_hash() -> str:
+    """Identity of the framework code; a passing selftest records it and `run` requires it."""
+    return hash_tree(ROOT / "tools")
+
 def new_id(prefix: str) -> str:
     return prefix + "-" + "".join(random.choices(ALPHABET, k=6 if prefix != "ev" else 8))
 
@@ -92,6 +96,7 @@ class State:
     validity: list = field(default_factory=list)
     invalid: dict = field(default_factory=dict)
     finals: list = field(default_factory=list)
+    selftests: list = field(default_factory=list)
 
     # ---------------- entities ----------------
     def active_assignment(self):
@@ -220,4 +225,6 @@ def derive() -> State:
             st.validity.append(e)
         elif t == "final":
             st.finals = e["vs"]
+        elif t == "selftest":
+            st.selftests.append(e)
     return st

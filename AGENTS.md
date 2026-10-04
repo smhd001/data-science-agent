@@ -44,7 +44,8 @@ next open question — keep going while time remains and the frontier has candid
 - Write for a reader who already has the log. Never restate what `status` shows.
 - Project facts belong in the log or `research/project.md`, never in your own memory.
 - Record a lasting environment fact (a library that crashes, a runtime limit) with `note --kind environment`.
-- If you change framework code (`tools/`), record why with `note --kind framework_issue`.
+- If you change framework code (`tools/`), record why with `note --kind framework_issue` and run `selftest`;
+  `run` refuses until the changed `tools/` passes it.
 
 ## Commands
 | | |

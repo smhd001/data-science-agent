@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rlog
-from rlog import ROOT, AXES, VERDICTS, append, derive, iso, now, parse_t, hash_file, hash_tree, new_id
+from rlog import ROOT, AXES, VERDICTS, append, derive, iso, now, parse_t, hash_file, hash_tree, new_id, tools_hash
 
 CAP_LINE, CAP_SHORT = 200, 300
 
@@ -73,6 +73,10 @@ def next_candidate(st):
         if fr[a]["open"]:
             q = st.questions[fr[a]["open"][0]]; return f"{q['id']} ({a}) {q['text'][:70]}"
     return None
+
+def selftest_stale(st) -> bool:
+    """True when tools/ differs from the code the last passing selftest ran on."""
+    return not st.selftests or st.selftests[-1].get("tools") != tools_hash()
 
 def tokens(s): return set(re.findall(r"[a-z0-9_]{3,}", (s or "").lower()))
 
@@ -173,6 +177,8 @@ def cmd_run(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
     if e["closed"]: fail(f"{a.experiment} is closed")
+    if selftest_stale(st):
+        fail("framework code (tools/) has no passing selftest: run `python tools/research.py selftest`")
     if git("status", "--porcelain", "--", "src", "configs", "tests"):
         fail("uncommitted changes in src/, configs/ or tests/. Commit them so the run has a code identity")
     p = project(); cap = p.get("max_concurrent_runs", 1)
@@ -336,6 +342,7 @@ def cmd_manifest(a):
     path = ROOT / "data" / "manifests" / "dataset.yaml"
     m = yaml.safe_load(path.read_text()) if path.exists() else {}
     files = m.get("files") or {}
+    path.parent.mkdir(parents=True, exist_ok=True)       # git does not keep the empty data/manifests/
     for f in sorted((ROOT / "data" / "raw").glob("*")):
         if f.is_file():
             entry = files.get(f.name) or {}
@@ -383,6 +390,7 @@ def cmd_status(a):
         if now() >= s0 + 0.9 * (d0 - s0) and not st.finals: print("final       90% of contest time elapsed: nominate with `final V-...`")
     live = [r for r in st.runs.values() if r["status"] == "running"]
     if live: print("running     " + ", ".join(f"{r['id']}@{r['host']}" for r in live))
+    if selftest_stale(st): print("selftest    tools/ has no passing selftest: `run` refuses until `selftest` passes")
     print(f"resources   {resources_line()}")
     for n in [n for n in st.notes if n["kind"] == "directive"][-3:]: print(f"directive   {n['text'][:110]}")
     envn = [n for n in st.notes if n["kind"] == "environment"]
@@ -454,7 +462,11 @@ def cmd_reconcile(a):
     print(f"reconciled {n} run(s)")
 
 def cmd_selftest(a):
-    sys.exit(subprocess.call([sys.executable, str(ROOT / "tools" / "selftest" / "run.py")]))
+    h = tools_hash()
+    rc = subprocess.call([sys.executable, str(ROOT / "tools" / "selftest" / "run.py")])
+    if rc == 0 and tools_hash() == h:
+        append("selftest", None, tools=h); print(f"recorded: tools/ {h} passes the selftest")
+    sys.exit(rc)
 
 
 # --------------------------------------------------------------------- main
