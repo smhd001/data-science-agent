@@ -1,0 +1,9 @@
+# Identity is this file's content hash. A change means a new file.
+supersedes: null
+rationale: initial protocol
+task: regression                  # regression | binary
+metric: {blocks: [rmse], combine: mean}
+direction: minimize               # minimize | maximize
+split: {kind: random, n_folds: 5, seed: 0}   # random | group (key) | time (key, holdout_fraction)
+split_key: null                   # the time or group column, if any
+submission_recipe: refit_all      # refit_all | fold

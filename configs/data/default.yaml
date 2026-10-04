@@ -1,0 +1,7 @@
+train: data/raw/train.csv
+test: data/raw/test.csv
+sample_submission: data/raw/sample_submission.csv
+id: id
+target: y
+files: [train.csv, test.csv, sample_submission.csv]   # every data file this config uses
+prepare: null      # optional "<pkg>.data.contest.prepare" for contest-specific joins

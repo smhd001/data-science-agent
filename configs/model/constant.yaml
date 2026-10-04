@@ -1,0 +1,2 @@
+_target_: ml_project.models.sk.build
+kind: constant

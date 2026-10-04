@@ -1,0 +1,57 @@
+# Working in this repository
+
+The log is the record and `status` is the present. Start every session — and every time after the
+conversation is compacted — with `python tools/research.py status`. Never write `research/log.jsonl`
+yourself. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take only IDs, numbers
+and choices.
+
+## Choosing what to try
+- Ideas are cheap: log several at once with `ideas`, one testable change per line, on the right axis.
+  The CLI shows similar questions; don't duplicate them.
+- Draft before refining: test at least three model families before tuning any. Promotion enforces it.
+- Prefer the axis touched least recently. When `status` lists retest candidates, reconsider them —
+  conditions have changed since they lost.
+- When progress stalls, look outside your own knowledge: search how others solved similar problems,
+  and log what you find with its source.
+- Act on findings. A validity finding or a data verdict should become a question on the axis it implies.
+
+## Judging results
+- Declare `--compare V-…` before running whenever a result could matter; exploratory runs can't promote.
+- Read per-fold scores, not only the mean. A gain that isn't consistent across folds is `mixed`.
+- The validity check shows how each feature separates validation rows from test rows:
+  1. separates under every holdout → the feature itself isn't comparable: drop or re-encode it;
+  2. separates only under some holdouts → it's a split choice: choose the holdout that represents test;
+  3. the target depends on a shifted feature → the target itself shifts: model that shift.
+- Trust local validation only as far as leaderboard agreement supports. A disagreement is a finding.
+- A run that fails to execute is not evidence against the idea.
+
+## Contest code
+Put contest-specific joins in a `prepare` function named in the data config, and contest features in a
+builder class with the interface `Builder(drop).fit(df).transform(df)`, selected with `features=…`.
+Compose the metric from the blocks in `evaluation/metrics.py` and check it against the rules' examples.
+
+## Delegating
+Send read-only investigations — profiling, long documents, web research — to the `investigate`
+subagent. Write, run and debug code yourself.
+
+## Time
+When the user gives you a budget or allows submissions, record it at once, with their words on stdin:
+`new A --until +3h --budget target --submissions 2`. Without it, `submit` refuses and no clock is shown.
+A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
+next open question — keep going while time remains and the frontier has candidates.
+
+## Writing
+- Write for a reader who already has the log. Never restate what `status` shows.
+- Project facts belong in the log or `research/project.md`, never in your own memory.
+- Record a lasting environment fact (a library that crashes, a runtime limit) with `note --kind environment`.
+- If you change framework code (`tools/`), record why with `note --kind framework_issue`.
+
+## Commands
+| | |
+| --- | --- |
+| `status [--full]`, `show ID`, `search terms`, `report` | read |
+| `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
+| `run E-… -- model=hgb model.max_iter=300` or `run E-… --script` | run (stdin script) |
+| `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
+| `submit V-… [--check]`, `score V-… --public x`, `final V-…` | contest |
+| `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |

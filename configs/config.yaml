@@ -1,0 +1,7 @@
+defaults:
+  - data: default
+  - model: constant
+  - features: tabular
+  - _self_
+protocol: proto-001
+exclude: []        # feature columns to drop, e.g. exclude=[Severity]

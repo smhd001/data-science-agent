@@ -1,0 +1,167 @@
+"""Self-test: the whole lifecycle on a synthetic contest, in a throwaway copy of this repository."""
+import json, shutil, subprocess, sys, tempfile, textwrap
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[2]
+RESULTS = []
+
+def check(name, ok, detail=""):
+    RESULTS.append(ok); print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail[:160]}]" if not ok and detail else ""))
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="selftest-")); repo = tmp / "repo"
+    shutil.copytree(SRC, repo, ignore=shutil.ignore_patterns("artifacts", "log.jsonl", "__pycache__", ".git", "raw", "notes"))
+    for d in ("artifacts/runs", "artifacts/submissions", "research/notes", "data/raw"): (repo / d).mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(Path(__file__).parent)); import make_data; make_data.make(repo / "data" / "raw")
+    pkgdir = next((repo / "src").glob("*/train.py")).parent
+    (pkgdir / "evaluation" / "protocols" / "proto-001.yaml").write_text(textwrap.dedent("""\
+        supersedes: null
+        rationale: selftest
+        task: regression
+        metric: {blocks: [mape, wmape], combine: mean, clip: [120, 2000]}
+        direction: minimize
+        split: {kind: time, key: created, holdout_fraction: 0.2}
+        split_key: created
+        submission_recipe: refit_all
+        """))
+    (repo / "research" / "project.md").write_text(textwrap.dedent("""\
+        ---
+        contest:
+          started_at: "2020-01-01T00:00:00Z"
+          deadline: "2099-01-01T00:00:00Z"
+          submission_quota: 2
+          quota_window_hours: 1
+          failed_submissions_count: false
+          final_selection_count: 1
+          unselected_default: best_public
+          public_scale: 100
+          external_data_allowed: false
+          pretrained_allowed: true
+        max_concurrent_runs: 2
+        stagnation_k: 2
+        ---
+        Synthetic self-test contest.
+        """))
+
+    def rs(*args, stdin=""):
+        p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=repo, input=stdin, capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+    def git(*args): subprocess.run(["git", *args], cwd=repo, capture_output=True)
+    def ids(out, prefix): import re; return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
+
+    rc, out = rs("manifest"); import yaml
+    man = repo / "data" / "manifests" / "dataset.yaml"; m = yaml.safe_load(man.read_text())
+    for k in m["files"]: m["files"][k]["role"] = "used"
+    man.write_text(yaml.safe_dump(m))
+    git("init", "-q"); git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    print(f"selftest in {repo}")
+
+    rc, out = rs("new", "A", "--until", "+60m", "--submissions", "2", stdin="Self-test: find the best model in an hour.")
+    check("assignment created", rc == 0, out)
+    rc, out = rs("ideas", stdin=textwrap.dedent("""\
+        model | Constant median baseline
+        model | Linear model draft
+        model | Gradient-boosted trees draft
+        model | k-nearest-neighbours draft
+        tuning | Smaller boosting budget
+        tuning | Even smaller boosting budget
+        """))
+    q = ids(out, "Q"); check("six ideas logged in one call", rc == 0 and len(q) == 6, out)
+    qc, ql, qh, qk, qt1, qt2 = q
+
+    # --- baseline: first run triggers the validity check
+    rc, out = rs("new", "E", qc); e0 = ids(out, "E")[0]
+    rc, out = rs("run", e0, "--", "model=constant")
+    check("baseline run succeeds", rc == 0, out)
+    check("validity check ran on first use", "validity check" in out, out)
+    rc, st = rs("status", "--full")
+    check("finds the vocabulary reset (sev -> data question)", "`sev`" in st and "[data]" in st, st)
+    check("finds the trend (created -> target/loss question)", "`created`" in st and "[target/loss]" in st, st)
+    check("does not flag the split key as a broken feature", "Drop or re-encode `created`" not in st, st)
+    qtrend = next(l.split()[0] for l in st.splitlines() if "`created`" in l and "target/loss" in l)
+
+    # --- a dirty working tree blocks runs
+    f = pkgdir / "models" / "sk.py"; f.write_text(f.read_text() + "\n# dirty\n")
+    rc, out = rs("run", e0, "--", "model=constant")
+    check("dirty src/ blocks `run`", rc != 0 and "uncommitted" in out, out)
+    git("checkout", "--", str(f))
+
+    rc, out = rs("close", e0, "--verdict", "supported", "--changed", stdin="Baseline established.")
+    v0 = ids(out, "V")[0]; check("closing mints a solution", bool(v0), out)
+    rc, out = rs("promote", v0, stdin="Root baseline.")
+    check("root baseline promotes", rc == 0, out)
+
+    # --- drafts: the draft rule must hold before the first real promotion
+    def experiment(qid, overrides, verdict, compare=v0, changed=True):
+        rc, out = rs("new", "E", qid, *(["--compare", compare] if compare else []), stdin="")
+        eid = ids(out, "E")[0]; rc2, out2 = rs("run", eid, "--", *overrides)
+        rc3, out3 = rs("close", eid, "--verdict", verdict, *(["--changed"] if changed else []), stdin=f"{verdict} in selftest")
+        vs = ids(out3, "V"); return eid, (vs[0] if vs else None), out + out2 + out3
+    _, vl, out = experiment(ql, ["model=linear"], "supported")
+    rc, out = rs("promote", vl, stdin="Linear beats constant.")
+    check("promotion refused before 3 model drafts", rc != 0 and "draft" in out, out)
+    _, vh, out = experiment(qh, ["model=hgb"], "supported")
+    _, vk, out = experiment(qk, ["model=knn"], "unsupported")
+    rc, out = rs("promote", vh, stdin="Boosted trees beat the baseline.")
+    check("promotion allowed after 3 model drafts", rc == 0, out)
+
+    # --- exploratory results cannot promote
+    eid, vx, out = experiment(qh, ["model=hgb", "model.max_iter=300"], "mixed", compare=None)
+    rc, out = rs("promote", vx, stdin="Try it.")
+    check("exploratory (no declared comparison) cannot promote", rc != 0 and "comparison" in out, out)
+
+    # --- stagnation gate on `new E`
+    experiment(qt1, ["model=hgb", "model.max_iter=20"], "unsupported", compare=vh, changed=False)
+    experiment(qt2, ["model=hgb", "model.max_iter=10"], "unsupported", compare=vh, changed=False)
+    rc, out = rs("ideas", stdin="tuning | Tiny learning rate\n"); qt3 = ids(out, "Q")[0]
+    rc, out = rs("new", "E", qt3, "--compare", vh)
+    check("stalled: refuses without an externally sourced idea", rc != 0 and "external" in out, out)
+    rs("ideas", stdin="ensemble | Average boosted trees and kNN | https://example.org/writeup\n")
+    rc, out = rs("new", "E", qt3, "--compare", vh)
+    check("stalled: refuses another experiment on a stalled axis", rc != 0 and "stalled" in out, out)
+    rc, out = rs("new", "E", qtrend, "--compare", vh)
+    check("stalled: allows a different axis", rc == 0, out)
+    etr = ids(out, "E")[0]
+
+    # --- a win on another axis revives the approach-level loser (kNN), not tuning
+    rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
+    rc, out = rs("close", etr, "--verdict", "supported", "--changed", stdin="Absolute error handles the shifted scale better.")
+    vt = ids(out, "V")[0]
+    rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
+    promoted = rc == 0; check("target/loss win promotes", promoted, out)
+    rc, st = rs("status")
+    retest_line = next((l for l in st.splitlines() if l.startswith("retest")), "")
+    check("retest candidates show the kNN loser", promoted and qk in retest_line, st)
+    check("retest candidates exclude tuning", qt1 not in retest_line and qt2 not in retest_line, st)
+
+    # --- submission and quota
+    best = vt if promoted else vh
+    rc, out = rs("submit", best, "--check"); check("submit --check passes", rc == 0, out)
+    rs("submit", best); rs("score", best, "--public", "62.5")
+    rs("submit", vh); rc, out = rs("score", vh, "--public", "64.0")
+    rc, st = rs("status"); check("leaderboard agreement is derived", "agreement" in st and "of 1 changes" in st, st)
+    rc, out = rs("submit", best); check("quota / submission budget enforced", rc != 0, out)
+
+    # --- corrections and integrity
+    log = repo / "research" / "log.jsonl"
+    run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)
+    rc, out = rs("amend", run_end["id"], "--set", "score=0", stdin="try to rewrite a score")
+    check("a run's score cannot be amended", rc != 0 and "cannot be amended" in out, out)
+    before = len([l for l in log.read_text().splitlines() if l.strip()])
+    with open(log, "ab") as fh: fh.write(b'\n{"id":"ev-TORN","t":"2')          # a write torn by a crash
+    rc, out = rs("verdict", qt3, "--value", "skip", stdin="Not worth it now.")
+    lines = [l for l in log.read_text().splitlines() if l.strip()]
+    check("a torn line loses only itself", rc == 0 and len(lines) == before + 2 and '"skip"' in lines[-1], out)
+    rc, st = rs("status"); check("status reports the unreadable line", "1 unreadable" in st, st)
+    rc, out = rs("invalidate", "proto-001", stdin="metric bug found")
+    rc, st = rs("status"); check("invalidating the protocol makes dependants suspect", "suspect" in st, st)
+    rc, out = rs("report"); check("report renders", rc == 0 and "# Report" in out, out)
+
+    ok = all(RESULTS)
+    print(f"\n{sum(RESULTS)}/{len(RESULTS)} checks passed" + ("" if ok else "  -- SELFTEST FAILED"))
+    if ok: shutil.rmtree(tmp)
+    sys.exit(0 if ok else 1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,2 @@
+_target_: ml_project.data.features.TabularFeatures
+_partial_: true   # train.py supplies the columns to drop
