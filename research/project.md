@@ -8,10 +8,15 @@ contest:
   final_selection_count: 1
   unselected_default: best_public   # best_public | last | all_count | none
   public_scale: 1           # public score = local metric x scale (100 if the leaderboard shows percent)
+  public_noise: null        # public gap between two seeds of one recipe; needed before public scores can decide a promotion
   external_data_allowed: false
   pretrained_allowed: true
 max_concurrent_runs: 2
 stagnation_k: 6
+promotion_judge: null      # local | public_when_scored | both. Decide at bootstrap: is the public leaderboard large and
+                           # representative of the private one, and are submissions plentiful? promote refuses until set
+primary_protocol: proto-001   # the protocol whose score judges local promotions; other protocols are diagnostics
+local_noise: 0             # a local gain must exceed this (seed or fold noise of the primary protocol)
 ---
 # Task brief
 

@@ -23,12 +23,21 @@ and choices.
   2. separates only under some holdouts → it's a split choice: choose the holdout that represents test;
   3. the target depends on a shifted feature → the target itself shifts: model that shift.
 - Trust local validation only as far as leaderboard agreement supports. A disagreement is a finding.
+- `promotion_judge` in `research/project.md` says which evidence promotes: `local` (the primary protocol's score),
+  `public_when_scored` (public decides once both have public scores) or `both` (win on one, lose on neither).
+  A gain must exceed that judge's noise: `local_noise`, `contest.public_noise`. Measure them, don't guess: the
+  score gap between two seeds of one recipe.
+- `status` shows, for solutions and their declared comparisons, how often public agreed when local said better or
+  worse. If local's improvements rarely hold, revisit the primary protocol or `promotion_judge`.
 - A run that fails to execute is not evidence against the idea.
 
 ## Contest code
 Put contest-specific joins in a `prepare` function named in the data config, and contest features in a
 builder class with the interface `Builder(drop).fit(df).transform(df)`, selected with `features=…`.
 Compose the metric from the blocks in `evaluation/metrics.py` and check it against the rules' examples.
+Post-process an earlier run's predictions with `run E-… --base R-… --script`: the script reads
+`$RESEARCH_BASE_DIR/{oof,preds_test}.csv` and writes `preds_test.csv` (and `oof.csv` if the transform applies to
+validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
 
 ## Delegating
 Send read-only investigations — profiling, long documents, web research — to the `investigate`
@@ -52,7 +61,7 @@ next open question — keep going while time remains and the frontier has candid
 | --- | --- |
 | `status [--full]`, `show ID`, `search terms`, `report` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
-| `run E-… -- model=hgb model.max_iter=300` or `run E-… --script` | run (stdin script) |
+| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-… --script` | run (stdin script) |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
 | `submit V-… [--check]`, `score V-… --public x`, `final V-…` | contest |
 | `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |

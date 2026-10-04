@@ -161,17 +161,6 @@ class State:
                 if e.get("closed") and self.questions[e["q"]]["axis"] == "model"}
 
     # ---------------- contest ----------------
-    def agreement(self, direction: str):
-        """Did local and public agree on the direction of each consecutive change?"""
-        pts = [(s["t"], self.solutions[s["v"]].get("score"), s.get("public_norm"))
-               for s in self.submissions if s.get("public_norm") is not None and s["v"] in self.solutions]
-        pts = [p for p in pts if p[1] is not None]
-        agree = total = 0
-        for (_, l0, p0), (_, l1, p1) in zip(pts, pts[1:]):
-            if l1 == l0 or p1 == p0: continue
-            total += 1; agree += (l1 < l0) == (p1 < p0)
-        return agree, total, len(pts)
-
     def quota_used(self, window_h: float, count_failed: bool):
         cut = iso(now() - timedelta(hours=window_h))
         return [s for s in self.submissions if s["t"] > cut and (count_failed or not s.get("failed"))]

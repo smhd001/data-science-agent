@@ -28,6 +28,12 @@ def pkg() -> str:
     if len(found) != 1: fail(f"expected one package with train.py under src/, found {found}")
     return found[0]
 
+def mod(name: str):
+    """A module of the project package, e.g. mod("evaluation.metrics")."""
+    import importlib
+    sys.path.insert(0, str(ROOT / "src"))
+    return importlib.import_module(f"{pkg()}.{name}")
+
 def project() -> dict:
     import yaml
     p = ROOT / "research" / "project.md"
@@ -73,6 +79,62 @@ def next_candidate(st):
         if fr[a]["open"]:
             q = st.questions[fr[a]["open"][0]]; return f"{q['id']} ({a}) {q['text'][:70]}"
     return None
+
+def public_of(st, vid):
+    """The latest public score of a solution's uploads, or None if none was scored."""
+    scored = [s for s in st.solutions[vid]["submissions"] if s.get("public") is not None]
+    return scored[-1]["public"] if scored else None
+
+JUDGES = ("local", "public_when_scored", "both")
+
+def outcome(gain, noise) -> str:
+    return "win" if gain > noise else ("lose" if gain < -noise else "tie")
+
+def judge(st, v, c, p):
+    """Each judge's view of solution v against its comparison c: (outcome, detail). Outcome is win / tie / lose
+    beyond that judge's noise, 'unmeasured' when the judge has not scored both, or 'unset' when public_noise is missing.
+    Local judges only under the primary protocol; public scores use the protocol's direction."""
+    primary = p.get("primary_protocol")
+    if v["protocol"] != primary or c["protocol"] != primary or v.get("score") is None or c.get("score") is None:
+        local = ("unmeasured", f"both must be scored under the primary protocol {primary}; got {v['protocol']} and {c['protocol']}")
+    elif v["protocol_hash"] != c["protocol_hash"]:
+        local = ("unmeasured", f"{c['id']} was scored under an older {primary}; re-evaluate it")
+    else:
+        d = protocol(primary)["direction"]; noise = p.get("local_noise") or 0
+        gain = (c["score"] - v["score"]) if d == "minimize" else (v["score"] - c["score"])
+        local = (outcome(gain, noise), f"{v['score']:.5f} vs {c['score']:.5f}, local_noise {noise}")
+    pv, pc = public_of(st, v["id"]), public_of(st, c["id"])
+    noise = p.get("contest", {}).get("public_noise")
+    if pv is None or pc is None:
+        public = ("unmeasured", "both must have a public score")
+    elif noise is None:
+        public = ("unset", f"{pv} vs {pc}, public_noise not set")
+    else:
+        d = protocol(v["protocol"])["direction"]
+        public = (outcome((pc - pv) if d == "minimize" else (pv - pc), noise), f"{pv} vs {pc}, public_noise {noise}")
+    return local, public
+
+def agreement(st) -> dict:
+    """For each solution against the comparison it declared (same protocol, both scored publicly): did public move
+    the way local did? Changes that leave the local score unchanged are counted apart as public-only."""
+    res = {"better": [0, 0], "worse": [0, 0], "public_only": 0}
+    for vid, v in st.solutions.items():
+        cid = (st.experiments.get(v["e"]) or {}).get("compare")
+        if cid not in st.solutions: continue
+        c = st.solutions[cid]; pv, pc = public_of(st, vid), public_of(st, cid)
+        if None in (pv, pc, v.get("score"), c.get("score")) or v["protocol_hash"] != c["protocol_hash"]: continue
+        if v["score"] == c["score"]: res["public_only"] += 1; continue
+        if pv == pc: continue
+        minimize = protocol(v["protocol"])["direction"] == "minimize"
+        local_better, public_better = (v["score"] < c["score"]) == minimize, (pv < pc) == minimize
+        k = "better" if local_better else "worse"
+        res[k][1] += 1; res[k][0] += public_better == local_better
+    return res
+
+def agreement_line(st) -> str:
+    g = agreement(st); (ab, nb), (aw, nw) = g["better"], g["worse"]
+    if not (nb or nw or g["public_only"]): return "no solution and its declared comparison both have public scores yet"
+    return f"local better: public agreed {ab} of {nb} · local worse: public agreed {aw} of {nw} · public-only {g['public_only']}"
 
 def selftest_stale(st) -> bool:
     """True when tools/ differs from the code the last passing selftest ran on."""
@@ -173,6 +235,27 @@ def validity(st, cfg, overrides, proto, data_hash):
     for c, f in top: print(f"    {c:20s} {f['protocol']:.2f} | {f['random']:.2f}" + (f"  target rho {f['target_rho']}" if "target_rho" in f else ""))
     print(f"  {len(res['findings'])} finding(s) became questions")
 
+def score_base_run(rdir: Path, bdir: Path, proto: dict) -> dict:
+    """Score a --base run. The script writes preds_test.csv, and oof.csv when its transform applies to the
+    validation predictions; an untouched OOF is copied from the base and marks the run public-only."""
+    import numpy as np, pandas as pd
+    if not (rdir / "preds_test.csv").exists(): return {"alignment": "the script wrote no preds_test.csv"}
+    if not (rdir / "oof.csv").exists(): shutil.copyfile(bdir / "oof.csv", rdir / "oof.csv")
+    oof, boof = pd.read_csv(rdir / "oof.csv"), pd.read_csv(bdir / "oof.csv")
+    test, btest = pd.read_csv(rdir / "preds_test.csv"), pd.read_csv(bdir / "preds_test.csv")
+    ok, msg = mod("evaluation.checks").alignment(test.iloc[:, 0], btest.iloc[:, 0], test.iloc[:, 1:].to_numpy())
+    if ok and (list(oof.columns) != list(boof.columns) or len(oof) != len(boof)):
+        ok, msg = False, f"oof.csv must keep the base's rows and columns {list(boof.columns)}"
+    if not ok: return {"alignment": msg}
+    metrics = mod("evaluation.metrics")
+    total, parts = metrics.score(proto["metric"], oof["y"], oof["pred"])
+    m = {"score": total, "blocks": parts, "alignment": "ok",
+         "per_fold": {int(k): metrics.score(proto["metric"], g["y"], g["pred"])[0] for k, g in oof.groupby("fold")},
+         "public_only": bool((oof.iloc[:, 0].to_numpy() == boof.iloc[:, 0].to_numpy()).all()
+                             and np.allclose(oof["pred"], boof["pred"], rtol=0, atol=1e-12))}
+    (rdir / "metrics.json").write_text(json.dumps(m))
+    return m
+
 def cmd_run(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
@@ -184,17 +267,29 @@ def cmd_run(a):
     p = project(); cap = p.get("max_concurrent_runs", 1)
     if sum(r["status"] == "running" for r in st.runs.values()) >= cap: fail(f"{cap} runs already running")
     overrides = [x for x in a.rest if x != "--"]
-    cfg = compose(overrides)
-    proto = protocol(cfg.protocol)
-    manifest_path = ROOT / "data" / "manifests" / "dataset.yaml"
-    import yaml
-    manifest = yaml.safe_load(manifest_path.read_text()) if manifest_path.exists() else {}
     sys.path.insert(0, str(ROOT / "src"))
-    checks = __import__(f"{pkg()}.evaluation.checks", fromlist=["x"])
-    ok, msg = checks.data_usage(manifest, list(cfg.data.get("files", [])))
-    if not ok: fail(f"data usage: {msg}")
-    data_hash = hash_file(manifest_path) if manifest_path.exists() else None
-    validity(st, cfg, overrides, proto, data_hash)
+    base = bdir = None
+    if a.base:                        # post-processing: transform an earlier run's predictions
+        base = st.runs.get(a.base) or fail(f"unknown run {a.base}")
+        if base["status"] != "succeeded": fail(f"{a.base} did not succeed")
+        if not a.script: fail("--base needs --script: the script transforms the base run's predictions")
+        if overrides: fail("--base runs take no overrides: they inherit the base run's protocol and data")
+        bdir = ROOT / "artifacts" / "runs" / base["id"]
+        if not (bdir / "oof.csv").exists() or not (bdir / "preds_test.csv").exists():
+            fail(f"{a.base} has no oof.csv / preds_test.csv on this machine")
+        proto = protocol(base["protocol"])
+        if proto["hash"] != base["protocol_hash"]: fail(f"{base['protocol']} changed since {a.base} ran; re-run the base")
+        data_hash = base["data_hash"]
+    else:
+        cfg = compose(overrides)
+        proto = protocol(cfg.protocol)
+        manifest_path = ROOT / "data" / "manifests" / "dataset.yaml"
+        import yaml
+        manifest = yaml.safe_load(manifest_path.read_text()) if manifest_path.exists() else {}
+        ok, msg = mod("evaluation.checks").data_usage(manifest, list(cfg.data.get("files", [])))
+        if not ok: fail(f"data usage: {msg}")
+        data_hash = hash_file(manifest_path) if manifest_path.exists() else None
+        validity(st, cfg, overrides, proto, data_hash)
 
     rid = new_id("R"); rdir = ROOT / "artifacts" / "runs" / rid; snap = rdir / "snapshot"
     shutil.copytree(ROOT / "src", snap / "src", ignore=shutil.ignore_patterns("__pycache__"))
@@ -204,24 +299,30 @@ def cmd_run(a):
         cmd = [sys.executable, str(rdir / "script.py")]; shown = f"python script.py  (saved in {rid})"
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
-    env = {**os.environ, "RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src")}
+    env = {**os.environ, "RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
+           **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir)} if base else {})}
     t0 = time.time()
     with open(rdir / "log.txt", "w") as log:
         proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
         append("run_start", rid, e=e["id"], command=shown, overrides=overrides,
                code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
                protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash,
-               host=socket.gethostname(), pid=proc.pid)
+               host=socket.gethostname(), pid=proc.pid, **({"base": base["id"]} if base else {}))
         rc = proc.wait()
-    m = json.loads((rdir / "metrics.json").read_text()) if (rdir / "metrics.json").exists() else {}
+    if base:
+        m = score_base_run(rdir, bdir, proto) if rc == 0 else {}
+    else:
+        m = json.loads((rdir / "metrics.json").read_text()) if (rdir / "metrics.json").exists() else {}
     status = "succeeded" if rc == 0 and m.get("alignment", "ok") == "ok" else "failed"
     tail = (rdir / "log.txt").read_text().strip().splitlines()[-4:]
     arts = {f.name: hash_file(f) for f in rdir.iterdir() if f.is_file() and f.name != "log.txt"}
     append("run_end", rid, status=status, score=m.get("score"), metrics=m,
            resources={"seconds": round(time.time() - t0, 1),
                       "max_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024)},
-           artifacts=arts, error=None if status == "succeeded" else (m.get("alignment") if rc == 0 else f"exit {rc}"))
-    print(f"{rid} {status} in {time.time() - t0:.0f}s" + (f"  score {m['score']:.5f}" if m.get("score") is not None else ""))
+           artifacts=arts, error=None if status == "succeeded" else (m.get("alignment") if rc == 0 else f"exit {rc}"),
+           **({"public_only": m.get("public_only")} if base else {}))
+    print(f"{rid} {status} in {time.time() - t0:.0f}s" + (f"  score {m['score']:.5f}" if m.get("score") is not None else "")
+          + (f"  public-only (validation predictions unchanged from {base['id']})" if m.get("public_only") else ""))
     for line in tail[-(2 if status == "succeeded" else 4):]: print("  " + line[:150])
     print(f"  full log: artifacts/runs/{rid}/log.txt")
     if status == "failed": sys.exit(1)
@@ -239,10 +340,15 @@ def cmd_close(a):
     print(f"{e['id']} closed; {e['q']} -> {a.verdict}")
     if a.changed:
         if not runs: fail("no succeeded run to build a solution from")
-        proto = protocol(runs[-1]["protocol"])
-        best_run = runs[0]
-        for r in runs[1:]:
-            if r.get("score") is not None and better(proto["direction"], r["score"], best_run["score"]): best_run = r
+        # scores from different protocols are not comparable: mint from the primary protocol's runs if any,
+        # otherwise from the runs that share the latest run's protocol
+        same = ([r for r in runs if r["protocol"] == project().get("primary_protocol")]
+                or [r for r in runs if r["protocol_hash"] == runs[-1]["protocol_hash"]])
+        proto = protocol(same[-1]["protocol"])
+        scored = [r for r in same if r.get("score") is not None] or same
+        best_run = scored[0]
+        for r in scored[1:]:
+            if better(proto["direction"], r["score"], best_run["score"]): best_run = r
         vid = new_id("V")
         append("solution", vid, e=e["id"], parents=[e["compare"] or st.best()] if (e["compare"] or st.best()) else [],
                run=best_run["id"], code=best_run["code"], protocol=best_run["protocol"],
@@ -263,16 +369,27 @@ def cmd_promote(a):
         fail("the validity check has not run for this protocol and data")
     live = [p for p in st.promotions if not p.get("retracted")]
     e = st.experiments[v["e"]]; axis = st.questions[e["q"]]["axis"]
+    evidence = None
     if live:                                             # the first promotion is the root baseline
         if not e.get("compare"): fail(f"{e['id']} declared no comparison before its runs; exploratory results cannot promote")
         if len(live) == 1 and len(st.model_drafts()) < 3:
             fail(f"draft at least 3 model families before refining: {len(st.model_drafts())} model questions tested")
         c = st.solutions[e["compare"]]
-        if c["protocol_hash"] != v["protocol_hash"]: fail("the comparison used a different protocol; re-evaluate the baseline first")
-        direction = protocol(v["protocol"])["direction"]
-        if not better(direction, v["score"], c["score"]): fail(f"{v['id']} ({v['score']:.5f}) does not beat {c['id']} ({c['score']:.5f})")
-    append("promote", None, v=v["id"], replaced=st.best(), compare=e.get("compare"), axis=None if not live else axis, reason=reason)
-    print(f"{v['id']} promoted" + (f", replacing {st.best()}" if st.best() else " (root)"))
+        p = project(); policy = p.get("promotion_judge")
+        if policy not in JUDGES: fail(f"set promotion_judge in research/project.md to one of {', '.join(JUDGES)}")
+        local, public = judge(st, v, c, p)
+        if policy == "local": deciding = [local]
+        elif policy == "public_when_scored": deciding = [public if public[0] != "unmeasured" else local]
+        else: deciding = [j for j in (local, public) if j[0] != "unmeasured"]
+        if any(j[0] == "unset" for j in deciding):
+            fail("public scores decide here: set contest.public_noise in research/project.md (the public gap between two seeds of one recipe)")
+        wins = [j for j in deciding if j[0] == "win"]
+        if not wins or any(j[0] == "lose" for j in deciding):
+            fail(f"{v['id']} vs {c['id']} under promotion_judge={policy}: local {local[0]} ({local[1]}); public {public[0]} ({public[1]})")
+        evidence = "+".join(n for n, j in (("local", local), ("public", public)) if j in wins)
+    append("promote", None, v=v["id"], replaced=st.best(), compare=e.get("compare"), axis=None if not live else axis,
+           evidence=evidence, reason=reason)
+    print(f"{v['id']} promoted" + (f" on {evidence} evidence" if evidence else "") + (f", replacing {st.best()}" if st.best() else " (root)"))
 
 
 # --------------------------------------------------------------------- contest
@@ -368,9 +485,17 @@ def cmd_status(a):
     asg = st.active_assignment(); left = remaining(st)
     print(f"assignment  {asg['id'] + '  ' + (f'{left:.0f} min left' if left is not None else 'no time limit') + '  (' + asg['kind'] + ')' if asg else 'none'}")
     b = st.best()
-    print(f"best        {b + '  local ' + format(st.solutions[b]['score'], '.5f') if b else 'none'}")
+    if b:
+        pub = public_of(st, b)
+        ev = next((p.get("evidence") for p in reversed(st.promotions) if p["v"] == b and not p.get("retracted")), None)
+        print(f"best        {b}  local {st.solutions[b]['score']:.5f}" + (f"  public {pub}" if pub is not None else "")
+              + (f"  (promoted on {ev} evidence)" if ev else ""))
+    else:
+        print("best        none")
     sus = [v for v in st.solutions if st.suspect(v)]
     if sus: print(f"suspect     {', '.join(sus)}")
+    print(f"judge       {p.get('promotion_judge') or 'UNSET (promote refuses)'}  primary {p.get('primary_protocol')}  "
+          f"noise local {p.get('local_noise') or 0} / public {c.get('public_noise')}")
     fr = st.frontier()
     print("frontier    " + "  ".join(f"{ax} {len(f['open'])}/{f['tested']}" for ax, f in fr.items()) + "   (open/tested)")
     nxt = next_candidate(st)
@@ -379,9 +504,7 @@ def cmd_status(a):
     if rt: print(f"retest      {', '.join(rt)}")
     k = p.get("stagnation_k", 6); s = st.stalled_streak()
     print(f"stagnation  {len(s)}/{k} comparisons since the last promotion" + ("  -> gate active on `new E`" if len(s) >= k else ""))
-    if st.submissions:
-        ag, tot, n = st.agreement("minimize")
-        print(f"agreement   " + (f"local and public agreed on {ag} of {tot} changes" if tot else f"{n} calibration point(s); need 2"))
+    if st.submissions: print(f"agreement   {agreement_line(st)}")
     if c.get("submission_quota"):
         used = len(st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False)))
         print(f"quota       {c['submission_quota'] - used}/{c['submission_quota']} left in {c.get('quota_window_hours', 24)}h window")
@@ -435,7 +558,7 @@ def cmd_report(a):
     if subs:
         print("| submitted | local | public |\n| --- | --- | --- |")
         for s in subs: print(f"| {s['v']} | {st.solutions[s['v']]['score']:.5f} | {s['public']} |")
-        ag, tot, _ = st.agreement("minimize"); print(f"\nLocal and public agreed on the direction of {ag} of {tot} changes.\n")
+        print(f"\nAgreement on declared comparisons: {agreement_line(st)}.\n")
     print("## Questions by axis\n")
     for ax in AXES:
         qs = [q for q in st.questions.values() if q["axis"] == ax]
@@ -478,7 +601,8 @@ def main():
     x.add_argument("--compare"); x.add_argument("--until"); x.add_argument("--budget", default="target", choices=["target", "cap"])
     x.add_argument("--submissions", type=int, default=0)
     x = sp.add_parser("run"); x.add_argument("experiment"); x.add_argument("--script", action="store_true")
-    x.add_argument("rest", nargs=argparse.REMAINDER)
+    x.add_argument("--base", metavar="R-ID", help="post-process this run's predictions (with --script; the CLI scores the result)")
+    x.add_argument("rest", nargs="*", help="config overrides, best given after --")
     x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", required=True, choices=VERDICTS)
     x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")
     x = sp.add_parser("verdict"); x.add_argument("question"); x.add_argument("--value", required=True, choices=VERDICTS)
@@ -495,7 +619,11 @@ def main():
     x = sp.add_parser("show"); x.add_argument("id")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
     sp.add_parser("report"); sp.add_parser("reconcile"); sp.add_parser("selftest")
-    a = ap.parse_args()
+    argv = sys.argv[1:]                 # options may follow the ID; only what comes after -- is a config override
+    argv, extra = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
+    a = ap.parse_args(argv)
+    if hasattr(a, "rest"): a.rest = list(a.rest) + extra
+    elif extra: fail(f"{a.cmd} takes no config overrides")
     if a.cmd == "new" and a.kind == "E" and not a.question: fail("new E needs a question: new E Q-XXXXXX")
     globals()[f"cmd_{a.cmd}"](a)
 

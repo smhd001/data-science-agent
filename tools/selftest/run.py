@@ -1,5 +1,5 @@
 """Self-test: the whole lifecycle on a synthetic contest, in a throwaway copy of this repository."""
-import json, shutil, subprocess, sys, tempfile, textwrap
+import json, re, shutil, subprocess, sys, tempfile, textwrap
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2]
@@ -24,21 +24,35 @@ def main():
         split_key: created
         submission_recipe: refit_all
         """))
+    (pkgdir / "evaluation" / "protocols" / "proto-002.yaml").write_text(textwrap.dedent("""\
+        supersedes: null
+        rationale: selftest diagnostic protocol (narrow clip, so its scores are always lower)
+        task: regression
+        metric: {blocks: [mape], combine: mean, clip: [1000, 1001]}
+        direction: minimize
+        split: {kind: time, key: created, holdout_fraction: 0.3}
+        split_key: created
+        submission_recipe: refit_all
+        """))
     (repo / "research" / "project.md").write_text(textwrap.dedent("""\
         ---
         contest:
           started_at: "2020-01-01T00:00:00Z"
           deadline: "2099-01-01T00:00:00Z"
-          submission_quota: 2
+          submission_quota: 4
           quota_window_hours: 1
           failed_submissions_count: false
           final_selection_count: 1
           unselected_default: best_public
           public_scale: 100
+          public_noise: null
           external_data_allowed: false
           pretrained_allowed: true
         max_concurrent_runs: 2
         stagnation_k: 2
+        promotion_judge: local
+        primary_protocol: proto-001
+        local_noise: 0
         ---
         Synthetic self-test contest.
         """))
@@ -61,7 +75,10 @@ def main():
         p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=repo, input=stdin, capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
     def git(*args): subprocess.run(["git", *args], cwd=repo, capture_output=True)
-    def ids(out, prefix): import re; return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
+    def ids(out, prefix): return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
+    pm = repo / "research" / "project.md"
+    def setting(key, value):                 # change one research/project.md setting in this copy
+        pm.write_text(re.sub(rf"(?m)^(\s*{key}:).*$", rf"\g<1> {value}", pm.read_text()))
 
     rc, out = rs("manifest"); import yaml
     man = repo / "data" / "manifests" / "dataset.yaml"; m = yaml.safe_load(man.read_text())
@@ -158,6 +175,13 @@ def main():
     rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
     rc, out = rs("close", etr, "--verdict", "supported", "--changed", stdin="Absolute error handles the shifted scale better.")
     vt = ids(out, "V")[0]
+    setting("local_noise", 10)
+    rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
+    check("a local gain within local_noise does not promote", rc != 0 and "local tie" in out, out)
+    setting("local_noise", 0); setting("primary_protocol", "proto-002")
+    rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
+    check("local evidence counts only under the primary protocol", rc != 0 and "primary protocol" in out, out)
+    setting("primary_protocol", "proto-001")
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
     promoted = rc == 0; check("target/loss win promotes", promoted, out)
     rc, st = rs("status")
@@ -170,8 +194,64 @@ def main():
     rc, out = rs("submit", best, "--check"); check("submit --check passes", rc == 0, out)
     rs("submit", best); rs("score", best, "--public", "62.5")
     rs("submit", vh); rc, out = rs("score", vh, "--public", "64.0")
-    rc, st = rs("status"); check("leaderboard agreement is derived", "agreement" in st and "of 1 changes" in st, st)
+    rc, st = rs("status"); check("agreement is derived from declared comparisons", "local better: public agreed 1 of 1" in st, st)
     rc, out = rs("submit", best); check("quota / submission budget enforced", rc != 0, out)
+
+    # --- post-processing runs (--base): the CLI scores them; an untouched OOF makes them public-only
+    def new_ids(out): return [l.split()[0] for l in out.splitlines() if re.match(r"[QE]-[2-9A-Z]{6}\b", l)]
+    def score_in(out): m = re.search(r"score[ =](\d+\.\d+)", out); return float(m.group(1)) if m else None
+    rs("new", "A", "--until", "+60m", "--submissions", "2", stdin="Self-test: try post-processing ideas.")
+    base_run = re.search(r"run=(R-[2-9A-Z]{6})", rs("show", best)[1]).group(1)
+    qp1, qp2 = new_ids(rs("ideas", stdin="target/loss | Scale test predictions down by 10%\n"
+                                         "target/loss | Replace validation predictions with a constant\n")[1])
+    ep1, ep2 = new_ids(rs("new", "E", qp1, "--compare", best)[1])[0], new_ids(rs("new", "E", qp2, "--compare", best)[1])[0]
+    rc, out = rs("run", ep1, "--base", "R-NONEXX", "--script", stdin="pass\n")
+    check("--base refuses an unknown run", rc != 0 and "unknown run" in out, out)
+    scale_test = textwrap.dedent("""\
+        import os, pandas as pd
+        b, o = os.environ["RESEARCH_BASE_DIR"], os.environ["RESEARCH_RUN_DIR"]
+        p = pd.read_csv(f"{b}/preds_test.csv"); p[p.columns[1]] *= 0.9; p.to_csv(f"{o}/preds_test.csv", index=False)
+        """)
+    rc, out = rs("run", ep1, "--base", base_run, "--script", stdin=scale_test)
+    check("--base run with untouched OOF is public-only, at the base's score",
+          rc == 0 and "public-only" in out and score_in(out) == round(score_in(rs("show", best)[1]), 5), out)
+    rc, out = rs("run", ep2, "--base", base_run, "--script", stdin=scale_test + textwrap.dedent("""\
+        f = pd.read_csv(f"{b}/oof.csv"); f["pred"] = 1.0; f.to_csv(f"{o}/oof.csv", index=False)
+        """))
+    check("--base run that changes OOF gets a new score from the CLI",
+          rc == 0 and "public-only" not in out and score_in(out) not in (None, round(score_in(rs("show", best)[1]), 5)), out)
+
+    # --- promotion_judge decides which evidence promotes: local | public_when_scored | both
+    vp = ids(rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1], "V")[0]
+    vq = ids(rs("close", ep2, "--verdict", "unsupported", "--changed", stdin="Local got worse.")[1], "V")[0]
+    rs("submit", vp); rs("score", vp, "--public", "61.0")            # best scored 62.5; lower is better
+    rs("submit", vq); rs("score", vq, "--public", "61.5")
+    rc, st = rs("status")
+    check("agreement counts disagreements and public-only changes apart",
+          "local worse: public agreed 0 of 1" in st and "public-only 1" in st, st)
+    rc, out = rs("promote", vp, stdin="Better on public.")
+    check("judge=local: a public-only win does not promote", rc != 0 and "local tie" in out, out)
+    setting("promotion_judge", "public_when_scored")
+    rc, out = rs("promote", vp, stdin="Better on public.")
+    check("judge=public_when_scored: refused until public_noise is recorded", rc != 0 and "public_noise" in out, out)
+    setting("public_noise", 2.0)
+    rc, out = rs("promote", vp, stdin="Better on public.")
+    check("a public gain within public_noise does not promote", rc != 0 and "public tie" in out, out)
+    setting("public_noise", 0.5); setting("promotion_judge", "both")
+    rc, out = rs("promote", vq, stdin="Better on public, worse locally.")
+    check("judge=both: a public win with a local loss does not promote", rc != 0 and "local lose" in out, out)
+    rc, out = rs("promote", vp, stdin="Better on public, unchanged locally.")
+    check("judge=both: a public win with a local tie promotes", rc == 0 and "public evidence" in out, out)
+    rc, st = rs("status"); check("status shows the best with its public score and evidence",
+                                 vp in st and "public 61.0" in st and "public evidence" in st, st)
+
+    # --- a solution's local score comes from one protocol: the primary one when an experiment ran several
+    qm = new_ids(rs("ideas", stdin="model | Boosted trees under two protocols\n")[1])[0]
+    em = new_ids(rs("new", "E", qm)[1])[0]
+    rs("run", em, "--", "model=hgb", "protocol=proto-002"); rs("run", em, "--", "model=hgb")
+    vm = ids(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1], "V")[0]
+    out = rs("show", vm)[1]
+    check("close mints from the primary protocol's run, not the lowest score across protocols", "protocol=proto-001" in out, out)
 
     # --- corrections and integrity
     log = repo / "research" / "log.jsonl"
