@@ -1,13 +1,15 @@
 """Mechanical integrity checks. Each returns (ok, message)."""
 import numpy as np, pandas as pd
 
-def split_integrity(proto, train, folds):
+def split_integrity(proto, train, pairs):
+    """pairs: (train_mask, valid_mask) per fold, from splits.make."""
     s = proto["split"]
-    for k in sorted(set(folds) - {-1}):
-        tr, va = folds != k, folds == k
-        if s["kind"] == "time" and train.loc[tr, s["key"]].max() > train.loc[va, s["key"]].min():
+    for k, (tr, va) in enumerate(pairs):
+        if (tr & va).any(): return False, f"fold {k}: rows in both training and validation"
+        if not va.any(): return False, f"fold {k}: no validation rows"
+        if s.get("kind") in ("time", "rolling") and tr.any() and train.loc[tr, s["key"]].max() > train.loc[va, s["key"]].min():
             return False, f"fold {k}: training rows are later than validation rows"
-        if s["kind"] == "group" and set(train.loc[tr, s["key"]]) & set(train.loc[va, s["key"]]):
+        if s.get("kind") == "group" and set(train.loc[tr, s["key"]]) & set(train.loc[va, s["key"]]):
             return False, f"fold {k}: a group appears in both training and validation"
     return True, "ok"
 

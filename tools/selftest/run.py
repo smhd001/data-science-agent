@@ -14,6 +14,29 @@ def main():
     for d in ("artifacts/runs", "artifacts/submissions", "research/notes", "data/raw"): (repo / d).mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(Path(__file__).parent)); import make_data; make_data.make(repo / "data" / "raw")
     pkgdir = next((repo / "src").glob("*/train.py")).parent
+    import pandas as pd                       # a multiclass variant of the synthetic contest: bands of y
+    raw = repo / "data" / "raw"; tr, te = pd.read_csv(raw / "train.csv"), pd.read_csv(raw / "test.csv")
+    tr["band"] = pd.cut(tr["y"], [-1, 300, 600, 1200, 1e12], labels=["low", "mid", "high", "top"]).astype(str)
+    tr.drop(columns="y").to_csv(raw / "train_cls.csv", index=False); te.to_csv(raw / "test_cls.csv", index=False)
+    pd.DataFrame({"id": te["id"], "band": "low"}).to_csv(raw / "sample_cls.csv", index=False)
+    for name, text in {
+        "proto-cls": "task: multiclass\nclasses: [low, mid, high, top]\nmetric: {blocks: [balanced_accuracy]}\n"
+                     "direction: maximize\nsplit: {kind: stratified, n_folds: 3, seed: 0}\n",
+        "proto-fn": "task: regression\nmetric: {fn: %s.evaluation.custom.top_error}\ndirection: minimize\n"
+                    "split: {fn: %s.evaluation.custom.halves}\n" % (pkgdir.name, pkgdir.name),
+        "proto-roll": "task: regression\nmetric: {blocks: [mape], clip: [120, 2000]}\ndirection: minimize\n"
+                      "split: {kind: rolling, key: created, n_folds: 3, holdout_fraction: 0.3, gap: 10}\nsplit_key: created\n",
+    }.items():
+        (pkgdir / "evaluation" / "protocols" / f"{name}.yaml").write_text("supersedes: null\nrationale: selftest\n" + text
+                                                                          + "submission_recipe: refit_all\n")
+    (pkgdir / "evaluation" / "custom.py").write_text(textwrap.dedent("""\
+        import numpy as np
+        def top_error(y, p):                     # a contest metric: the share of rows off by more than 500
+            return float(np.mean(np.abs(np.asarray(p) - np.asarray(y)) > 500))
+        def halves(train, target, **_):          # a contest split: train on the first half of the rows
+            first = np.arange(len(train)) < len(train) // 2
+            return [(first, ~first)]
+        """))
     (pkgdir / "evaluation" / "protocols" / "proto-001.yaml").write_text(textwrap.dedent("""\
         supersedes: null
         rationale: selftest
@@ -39,7 +62,7 @@ def main():
         contest:
           started_at: "2020-01-01T00:00:00Z"
           deadline: "2099-01-01T00:00:00Z"
-          submission_quota: 4
+          submission_quota: 6
           quota_window_hours: 1
           failed_submissions_count: false
           final_selection_count: 1
@@ -58,16 +81,22 @@ def main():
         """))
     # the project's own configs point at its contest code; the synthetic contest needs the generic ones
     pkg = pkgdir.name
+    FILES = "files: [train.csv, test.csv, sample_submission.csv, train_cls.csv, test_cls.csv, sample_cls.csv]\nprepare: null\n"
     for rel, text in {
         "config.yaml": "defaults:\n  - data: default\n  - model: constant\n  - features: tabular\n  - _self_\n"
                        "protocol: proto-001\nexclude: []\n",
         "data/default.yaml": "train: data/raw/train.csv\ntest: data/raw/test.csv\nsample_submission: data/raw/sample_submission.csv\n"
-                             "id: id\ntarget: y\nfiles: [train.csv, test.csv, sample_submission.csv]\nprepare: null\n",
+                             "id: id\ntarget: y\n" + FILES,
+        "data/cls.yaml": "train: data/raw/train_cls.csv\ntest: data/raw/test_cls.csv\nsample_submission: data/raw/sample_cls.csv\n"
+                         "id: id\ntarget: band\nsubmission: label\n" + FILES,
         "features/tabular.yaml": f"_target_: {pkg}.data.features.TabularFeatures\n_partial_: true\n",
         "model/constant.yaml": f"_target_: {pkg}.models.sk.build\nkind: constant\n",
         "model/linear.yaml": f"_target_: {pkg}.models.sk.build\nkind: linear\n",
         "model/hgb.yaml": f"_target_: {pkg}.models.sk.build\nkind: hgb\nmax_iter: 200\n",
         "model/knn.yaml": f"_target_: {pkg}.models.sk.build\nkind: knn\nn_neighbors: 25\n",
+        "model/lgbm.yaml": f"_target_: {pkg}.models.sk.build\nkind: lgbm\nn_estimators: 100\n",
+        "model/xgb.yaml": f"_target_: {pkg}.models.sk.build\nkind: xgb\nn_estimators: 100\n",
+        "model/catboost.yaml": f"_target_: {pkg}.models.sk.build\nkind: catboost\niterations: 100\n",
     }.items():
         p = repo / "configs" / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
 
@@ -283,6 +312,46 @@ def main():
     vm = ids(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1], "V")[0]
     out = rs("show", vm)[1]
     check("close mints from the primary protocol's run, not the lowest score across protocols", "protocol=proto-001" in out, out)
+
+    # --- the run contract: any run writes oof.csv and preds_test.csv; the CLI scores them with the protocol's metric
+    qsc, qcl, qfn, qro, qgb = new_ids(rs("ideas", stdin="model | A scripted model under the run contract\n"
+        "model | Bands as a multiclass task\nvalidation | A contest metric and split given by name\n"
+        "validation | Rolling time folds\nmodel | Gradient-boosting libraries\n")[1])
+    esc = rs("new", "E", qsc, "--quiet")[1].strip()
+    rc, out = rs("run", esc, "--script", stdin=textwrap.dedent("""\
+        import os, json, pandas as pd
+        o = os.environ["RESEARCH_RUN_DIR"]; tr, te = pd.read_csv("data/raw/train.csv"), pd.read_csv("data/raw/test.csv")
+        tr = tr.sort_values("created"); va = tr.tail(len(tr) // 5); med = tr.head(len(tr) - len(va))["y"].median()
+        pd.DataFrame({"id": va["id"], "fold": 0, "y": va["y"], "pred": med}).to_csv(f"{o}/oof.csv", index=False)
+        pd.DataFrame({"id": te["id"], "pred": med}).to_csv(f"{o}/preds_test.csv", index=False)
+        json.dump({"score": 0.0}, open(f"{o}/metrics.json", "w"))      # a self-reported score is ignored
+        """))
+    check("a script run is scored by the CLI, not by itself", rc == 0 and score_in(out) not in (None, 0.0), out)
+    rc, out = rs("run", esc, "--script", stdin="print('trained, wrote nothing')\n")
+    check("a run that writes no oof.csv fails", rc != 0 and "no oof.csv" in out, out)
+
+    # --- multiclass: class labels in, probabilities per class, balanced accuracy, a label submission out
+    ecl = rs("new", "E", qcl, "--quiet")[1].strip()
+    rc, out = rs("run", ecl, "--", "data=cls", "protocol=proto-cls", "model=hgb")
+    check("a multiclass run is scored with balanced accuracy", rc == 0 and 0.25 < (score_in(out) or 0) <= 1, out)
+    rc, out = rs("run", ecl, "--", "data=cls", "protocol=proto-cls", "model=lgbm")
+    check("lgbm handles a multiclass task", rc == 0, out)
+    vcl = ids(rs("close", ecl, "--verdict", "supported", "--changed", stdin="Bands work.")[1], "V")[0]
+    rs("new", "A", "--until", "+30m", "--submissions", "1", stdin="Self-test: check a label submission.")
+    rc, out = rs("submit", vcl, "--check"); f = re.search(r"(artifacts/submissions/\S+\.csv)", out)
+    labels = set(pd.read_csv(repo / f.group(1))["band"]) if f else set()
+    check("a multiclass solution submits as class labels", rc == 0 and bool(labels) and labels <= {"low", "mid", "high", "top"}, out)
+
+    # --- a protocol can name contest code for its metric and split; rolling folds train on the past only
+    rc, out = rs("run", rs("new", "E", qfn, "--quiet")[1].strip(), "--", "protocol=proto-fn", "model=hgb")
+    check("a protocol can name a contest metric and split", rc == 0 and score_in(out) is not None and 0 <= score_in(out) <= 1, out)
+    rc, out = rs("run", rs("new", "E", qro, "--quiet")[1].strip(), "--", "protocol=proto-roll", "model=hgb")
+    rid = re.search(r"(R-[2-9A-Z]{6}) succeeded", out)
+    folds = json.loads((repo / "artifacts" / "runs" / rid.group(1) / "metrics.json").read_text())["per_fold"] if rid else {}
+    check("rolling time folds: three folds, each trained on earlier rows", rc == 0 and len(folds) == 3, out)
+    egb = rs("new", "E", qgb, "--quiet")[1].strip()
+    for m in ("lgbm", "xgb", "catboost"):
+        rc, out = rs("run", egb, "--", f"model={m}"); check(f"model={m} runs", rc == 0, out)
 
     # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
     rc, out = rs("worktree", "side")

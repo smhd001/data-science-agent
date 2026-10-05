@@ -38,7 +38,13 @@ The framework handles one task per repository: a contest with several tasks (dif
 files) gets a repository per task.
 Put contest-specific joins in a `prepare` function named in the data config, and contest features in a
 builder class with the interface `Builder(drop).fit(df).transform(df)`, selected with `features=…`.
-Compose the metric from the blocks in `evaluation/metrics.py` and check it against the rules' examples.
+Compose the metric from the blocks in `evaluation/metrics.py` and check it against the rules' examples; a metric or
+split the blocks can't express is a function in contest code, named in the protocol (`metric: {fn: …}`,
+`split: {fn: …}`). Tasks: regression, binary or multiclass (`classes` in label order). The data config's
+`submission` says how predictions fill the sample: `value`, `label` or `proba`.
+Every run writes `oof.csv` (id, fold, y, `pred` or `pred_<class>`…) and `preds_test.csv` (id and the same
+columns) to `$RESEARCH_RUN_DIR`; the CLI scores them with the protocol's metric. So a `--script` run can train
+anything, in any way, and is judged like every other run. Draft models: constant, linear, knn, hgb, lgbm, xgb, catboost.
 Post-process an earlier run's predictions with `run E-… --base R-… --script`: the script reads
 `$RESEARCH_BASE_DIR/{oof,preds_test}.csv` and writes `preds_test.csv` (and `oof.csv` if the transform applies to
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.

@@ -19,8 +19,7 @@ def _separability(a, b, col):
 
 def check(proto, train, test, target, id_col, max_rows=20000, seed=0):
     from ..evaluation import splits
-    folds = splits.make(proto, train)
-    val = train[folds == (0 if (folds == 0).any() else folds.max())]
+    val = train[splits.make(proto, train, target)[-1][1]]       # the last fold's validation rows (the latest, for time)
     rand = train.sample(n=len(val), random_state=seed)
     cap = lambda d: d.sample(n=min(len(d), max_rows), random_state=seed)
     val, rand, tst = cap(val), cap(rand), cap(test)
@@ -28,7 +27,7 @@ def check(proto, train, test, target, id_col, max_rows=20000, seed=0):
     feats = {}
     for c in [c for c in test.columns if c not in (id_col, target)]:
         f = {"protocol": _separability(val, tst, c), "random": _separability(rand, tst, c)}
-        if pd.api.types.is_numeric_dtype(train[c]):
+        if pd.api.types.is_numeric_dtype(train[c]) and pd.api.types.is_numeric_dtype(train[target]):
             f["target_rho"] = round(float(pd.Series(train[target].to_numpy()).corr(
                 pd.Series(train[c].to_numpy()), method="spearman")), 2)
         feats[c] = f

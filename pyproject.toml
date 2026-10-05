@@ -2,7 +2,7 @@
 name = "ml-project"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["hydra-core>=1.3", "pandas", "numpy", "scikit-learn", "pyyaml"]
+dependencies = ["hydra-core>=1.3", "pandas", "numpy", "scikit-learn", "pyyaml", "lightgbm", "xgboost", "catboost"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

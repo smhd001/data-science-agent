@@ -257,24 +257,43 @@ def validity(st, cfg, overrides, proto, data_hash):
     for c, f in top: print(f"    {c:20s} {f['protocol']:.2f} | {f['random']:.2f}" + (f"  target rho {f['target_rho']}" if "target_rho" in f else ""))
     print(f"  {len(res['findings'])} finding(s) became questions")
 
-def score_base_run(rdir: Path, bdir: Path, proto: dict) -> dict:
-    """Score a --base run. The script writes preds_test.csv, and oof.csv when its transform applies to the
-    validation predictions; an untouched OOF is copied from the base and marks the run public-only."""
+def score_run(rdir: Path, proto: dict, ref_ids=None, bdir: Path | None = None) -> dict:
+    """Score a run from the files it wrote (the run contract): oof.csv (id, fold, y, pred or pred_<class>...) and
+    preds_test.csv (id and the same prediction columns), with the protocol's metric. ref_ids: the ids preds_test.csv
+    must cover. A --base run that leaves oof.csv untouched gets the base's copy and is marked public-only."""
     import numpy as np, pandas as pd
-    if not (rdir / "preds_test.csv").exists(): return {"alignment": "the script wrote no preds_test.csv"}
-    if not (rdir / "oof.csv").exists(): shutil.copyfile(bdir / "oof.csv", rdir / "oof.csv")
-    oof, boof = pd.read_csv(rdir / "oof.csv"), pd.read_csv(bdir / "oof.csv")
-    test, btest = pd.read_csv(rdir / "preds_test.csv"), pd.read_csv(bdir / "preds_test.csv")
-    ok, msg = mod("evaluation.checks").alignment(test.iloc[:, 0], btest.iloc[:, 0], test.iloc[:, 1:].to_numpy())
-    if ok and (list(oof.columns) != list(boof.columns) or len(oof) != len(boof)):
-        ok, msg = False, f"oof.csv must keep the base's rows and columns {list(boof.columns)}"
-    if not ok: return {"alignment": msg}
+    if bdir and not (rdir / "oof.csv").exists(): shutil.copyfile(bdir / "oof.csv", rdir / "oof.csv")
+    for f in ("oof.csv", "preds_test.csv"):
+        if not (rdir / f).exists(): return {"alignment": f"the run wrote no {f}"}
+    oof, test = pd.read_csv(rdir / "oof.csv"), pd.read_csv(rdir / "preds_test.csv")
+    pcols = [c for c in oof.columns if c == "pred" or c.startswith("pred_")]
+    if list(oof.columns[1:3]) != ["fold", "y"] or not pcols:
+        return {"alignment": "oof.csv needs columns id, fold, y, then pred or pred_<class>..."}
+    if list(test.columns[1:]) != pcols: return {"alignment": f"preds_test.csv needs columns id, {', '.join(pcols)}"}
+    ok, msg = mod("evaluation.checks").alignment(test.iloc[:, 0], test.iloc[:, 0] if ref_ids is None else ref_ids,
+                                                 test[pcols].to_numpy())
+    if not ok: return {"alignment": f"preds_test.csv: {msg}"}
+    if oof[pcols].isna().any().any(): return {"alignment": "oof.csv has missing predictions"}
+    task = proto.get("task", "regression")
+    if task == "regression":
+        y, p = oof["y"].to_numpy(float), oof[pcols[0]].to_numpy(float)
+    else:
+        classes = [str(c) for c in (proto.get("classes") or ([c[5:] for c in pcols] if pcols != ["pred"] else sorted(oof["y"].astype(str).unique())))]
+        y = oof["y"].astype(str).map({c: i for i, c in enumerate(classes)})
+        if y.isna().any(): return {"alignment": f"oof.csv labels outside the classes {classes}"}
+        y = y.to_numpy(int)
+        p = (np.column_stack([1 - oof["pred"], oof["pred"]]) if pcols == ["pred"]
+             else oof[[f"pred_{c}" for c in classes]].to_numpy(float))
     metrics = mod("evaluation.metrics")
-    total, parts = metrics.score(proto["metric"], oof["y"], oof["pred"])
+    total, parts = metrics.score(proto["metric"], y, p)
+    folds = oof["fold"].to_numpy()
     m = {"score": total, "blocks": parts, "alignment": "ok",
-         "per_fold": {int(k): metrics.score(proto["metric"], g["y"], g["pred"])[0] for k, g in oof.groupby("fold")},
-         "public_only": bool((oof.iloc[:, 0].to_numpy() == boof.iloc[:, 0].to_numpy()).all()
-                             and np.allclose(oof["pred"], boof["pred"], rtol=0, atol=1e-12))}
+         "per_fold": {int(k): metrics.score(proto["metric"], y[folds == k], p[folds == k])[0] for k in sorted(set(folds))}}
+    if bdir:
+        boof = pd.read_csv(bdir / "oof.csv")
+        m["public_only"] = bool(list(boof.columns) == list(oof.columns) and len(boof) == len(oof)
+                                and (boof.iloc[:, 0].to_numpy() == oof.iloc[:, 0].to_numpy()).all()
+                                and np.allclose(boof[pcols].to_numpy(float), oof[pcols].to_numpy(float), rtol=0, atol=1e-12))
     (rdir / "metrics.json").write_text(json.dumps(m))
     return m
 
@@ -312,6 +331,11 @@ def cmd_run(a):
         if not ok: fail(f"data usage: {msg}")
         data_hash = hash_file(manifest_path) if manifest_path.exists() else None
         validity(st, cfg, overrides, proto, data_hash)
+    ref_ids = None
+    if base:
+        import pandas as pd; ref_ids = pd.read_csv(bdir / "preds_test.csv").iloc[:, 0]
+    elif cfg.data.get("sample_submission") and (ROOT / cfg.data.sample_submission).exists():
+        import pandas as pd; ref_ids = pd.read_csv(ROOT / cfg.data.sample_submission).iloc[:, 0]
 
     rid = new_id("R"); rdir = ROOT / "artifacts" / "runs" / rid; snap = rdir / "snapshot"
     shutil.copytree(ROOT / "src", snap / "src", ignore=shutil.ignore_patterns("__pycache__"))
@@ -332,10 +356,7 @@ def cmd_run(a):
                protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash,
                host=socket.gethostname(), pid=proc.pid, model=model, **({"base": base["id"]} if base else {}))
         rc = proc.wait()
-    if base:
-        m = score_base_run(rdir, bdir, proto) if rc == 0 else {}
-    else:
-        m = json.loads((rdir / "metrics.json").read_text()) if (rdir / "metrics.json").exists() else {}
+    m = score_run(rdir, proto, ref_ids, bdir) if rc == 0 else {}       # the CLI scores every run
     status = "succeeded" if rc == 0 and m.get("alignment", "ok") == "ok" else "failed"
     tail = (rdir / "log.txt").read_text().strip().splitlines()[-4:]
     arts = {f.name: hash_file(f) for f in rdir.iterdir() if f.is_file() and f.name != "log.txt"}
@@ -346,6 +367,7 @@ def cmd_run(a):
            **({"public_only": m.get("public_only")} if base else {}))
     print(f"{rid} {status} in {time.time() - t0:.0f}s" + (f"  score {m['score']:.5f}" if m.get("score") is not None else "")
           + (f"  public-only (validation predictions unchanged from {base['id']})" if m.get("public_only") else ""))
+    if status == "failed": print(f"  error: {m.get('alignment') if rc == 0 else f'exit {rc}'}")
     for line in tail[-(2 if status == "succeeded" else 4):]: print("  " + line[:150])
     print(f"  full log: artifacts/runs/{rid}/log.txt")
     if status == "failed": sys.exit(1)
@@ -438,11 +460,16 @@ def cmd_submit(a):
     if v.get("pretrained") and not c.get("pretrained_allowed", True): fail("this solution uses pretrained weights; the rules forbid it")
     sys.path.insert(0, str(ROOT / "src"))
     sub_mod = __import__(f"{pkg()}.submission", fromlist=["x"]); checks = __import__(f"{pkg()}.evaluation.checks", fromlist=["x"])
-    cfg = compose([])
+    r = st.runs[v["run"]]
+    while r.get("base"): r = st.runs[r["base"]]           # the configuration the solution was trained with
+    cfg = compose(r.get("overrides") or [])
     out = Path(a.file) if a.file else ROOT / "artifacts" / "submissions" / f"{v['id']}_{now():%Y%m%dT%H%M%S}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     if not a.file:
-        sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / v["run"] / "preds_test.csv", ROOT / cfg.data.sample_submission, out)
+        pr = protocol(v["protocol"])
+        sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / v["run"] / "preds_test.csv", ROOT / cfg.data.sample_submission,
+                                    out, kind=cfg.data.get("submission", "value"), classes=pr.get("classes"),
+                                    threshold=pr.get("threshold", 0.5))
     else:
         import pandas as pd; sub, sample = pd.read_csv(out), pd.read_csv(ROOT / cfg.data.sample_submission)
     ok, msg = checks.submission_format(sub, sample)

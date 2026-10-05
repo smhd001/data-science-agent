@@ -4,4 +4,5 @@ sample_submission: data/raw/sample_submission.csv
 id: id
 target: y
 files: [train.csv, test.csv, sample_submission.csv]   # every data file this config uses
+submission: value  # how predictions fill the sample: value | label (class names) | proba (a column per class)
 prepare: null      # optional "<pkg>.data.contest.prepare" for contest-specific joins

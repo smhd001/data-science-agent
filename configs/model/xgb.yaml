@@ -1,0 +1,5 @@
+_target_: ml_project.models.sk.build
+kind: xgb
+n_estimators: 500
+learning_rate: 0.05
+max_depth: 6

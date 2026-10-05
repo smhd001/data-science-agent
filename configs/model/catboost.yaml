@@ -1,0 +1,4 @@
+_target_: ml_project.models.sk.build
+kind: catboost
+iterations: 500
+learning_rate: 0.05
