@@ -5,7 +5,7 @@ agent or user sees -- best solution, frontier, quota, time left -- is derived he
 """
 from __future__ import annotations
 
-import hashlib, json, os, platform, random, re, sys
+import hashlib, json, os, platform, random, re, subprocess, sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -51,6 +51,46 @@ def tools_hash() -> str:
 def new_id(prefix: str) -> str:
     return prefix + "-" + "".join(random.choices(ALPHABET, k=6 if prefix != "ev" else 8))
 
+def main_root() -> Path:
+    """The main checkout. A worktree made by `research.py worktree` shares its log, runs, data and .venv."""
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
+                            capture_output=True, text=True).stdout.strip()
+    return Path(common).parent if common else ROOT
+
+def worktree_name() -> str:
+    m = main_root()
+    if m == ROOT: return "main"
+    return ROOT.name[len(m.name) + 1:] if ROOT.name.startswith(m.name + "-") else ROOT.name
+
+def _ancestors():
+    """argv of each ancestor process, nearest first (/proc on Linux, else `ps`)."""
+    pid = os.getppid()
+    for _ in range(30):
+        if pid <= 1: return
+        try:
+            argv = [a.decode(errors="ignore") for a in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if a]
+            ppid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            out = subprocess.run(["ps", "-o", "ppid=", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout.split(None, 1)
+            if not out: return
+            ppid, argv = int(out[0]), (out[1].split() if len(out) > 1 else [])
+        yield argv
+        pid = ppid
+
+_AGENT: str | None = None
+def agent() -> str:
+    """Who is writing: $RESEARCH_AGENT if set, else '<worktree>/<program>', the program being the first claude or
+    codex process above this one ('user' for a person at a shell). Recorded on every event as `by`."""
+    global _AGENT
+    if _AGENT is None:
+        prog = "user"
+        for argv in _ancestors():
+            exe, nxt = (os.path.basename(argv[0]).lower() if argv else ""), (argv[1].lower() if len(argv) > 1 else "")
+            hit = next((p for p in ("claude", "codex") if exe.startswith(p) or (exe.startswith(("node", "bun")) and p in nxt)), None)
+            if hit: prog = hit; break
+        _AGENT = os.environ.get("RESEARCH_AGENT") or f"{worktree_name()}/{prog}"
+    return _AGENT
+
 def env_stamp() -> dict:
     lock = next((ROOT / n for n in ("uv.lock", "requirements.lock", "requirements.txt", "pyproject.toml")
                  if (ROOT / n).exists()), None)
@@ -60,7 +100,7 @@ def env_stamp() -> dict:
 # --------------------------------------------------------------------- write / read
 def append(type_: str, ref: str | None = None, **fields) -> dict:
     """One event, one write() call, leading newline so a torn line never swallows the next."""
-    ev = {"id": new_id("ev"), "t": iso(now()), "type": type_, "ref": ref, "env": env_stamp(), **fields}
+    ev = {"id": new_id("ev"), "t": iso(now()), "type": type_, "ref": ref, "by": agent(), "env": env_stamp(), **fields}
     LOG.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
@@ -101,8 +141,10 @@ class State:
     selftests: list = field(default_factory=list)
 
     # ---------------- entities ----------------
-    def active_assignment(self):
-        return list(self.assignments.values())[-1] if self.assignments else None
+    def active_assignment(self, me: str | None = None):
+        """The latest assignment of agent `me` (anyone's when None); assignments recorded before identities count for all."""
+        mine = [a for a in self.assignments.values() if me is None or a.get("by") in (me, None)]
+        return mine[-1] if mine else None
 
     def verdicts(self, q):
         return self.questions[q]["verdicts"]
@@ -209,7 +251,7 @@ def derive() -> State:
             st.runs[ref] = {**e, "id": ref, "status": "running"}
             if e["e"] in st.experiments: st.experiments[e["e"]]["runs"].append(ref)
         elif t == "run_end" and ref in st.runs:
-            st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env")})
+            st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env", "by")})
             st.runs[ref]["ended"] = e["t"]
         elif t == "close" and ref in st.experiments:
             st.experiments[ref]["closed"] = e["t"]; st.experiments[ref]["closed_i"] = i

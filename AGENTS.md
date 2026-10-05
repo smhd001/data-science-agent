@@ -34,12 +34,20 @@ and choices.
 - A run that fails to execute is not evidence against the idea.
 
 ## Contest code
+The framework handles one task per repository: a contest with several tasks (different targets or submission
+files) gets a repository per task.
 Put contest-specific joins in a `prepare` function named in the data config, and contest features in a
 builder class with the interface `Builder(drop).fit(df).transform(df)`, selected with `features=…`.
 Compose the metric from the blocks in `evaluation/metrics.py` and check it against the rules' examples.
 Post-process an earlier run's predictions with `run E-… --base R-… --script`: the script reads
 `$RESEARCH_BASE_DIR/{oof,preds_test}.csv` and writes `preds_test.csv` (and `oof.csv` if the transform applies to
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
+
+## Working alongside other agents
+Each agent works in its own checkout: `./launch.sh attended opus --worktree NAME` (for another tool:
+`python tools/research.py worktree NAME`, then start it in `../<repo>-NAME`). The log, runs, data and `.venv` are
+shared; code is per branch. `status` shows your assignment and a line for the others; the submission quota is
+shared. Merge another agent's code with git when you want it.
 
 ## Delegating
 Send read-only investigations — profiling, long documents, web research — to the `investigate`
@@ -48,6 +56,8 @@ subagent. Write, run and debug code yourself.
 ## Time
 When the user gives you a budget or allows submissions, record it at once, with their words on stdin:
 `new A --until +3h --budget target --submissions 2`. Without it, `submit` refuses and no clock is shown.
+A user instruction that changes the current task's time or uploads is a new assignment with their words, not a
+directive; directives are standing instructions that outlive the task.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
 next open question — keep going while time remains and the frontier has candidates.
 

@@ -14,14 +14,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rlog
-from rlog import ROOT, AXES, VERDICTS, append, derive, iso, now, parse_t, hash_file, hash_tree, new_id, tools_hash
+from rlog import ROOT, AXES, VERDICTS, agent, append, derive, iso, now, parse_t, hash_file, hash_tree, new_id, tools_hash
 
 CAP_LINE, CAP_SHORT = 200, 300
 
 
 # --------------------------------------------------------------------- helpers
 def fail(msg):
-    print(f"REFUSED: {msg}"); sys.exit(1)
+    print(f"REFUSED: {msg}", file=sys.__stdout__); sys.exit(1)
+
+def ident(x):
+    """With --quiet, a minted ID (or path) is all a command prints, so scripts can capture it."""
+    if QUIET: print(x, file=sys.__stdout__)
+QUIET = False
 
 def pkg() -> str:
     found = [p.parent.name for p in (ROOT / "src").glob("*/train.py")]
@@ -74,7 +79,7 @@ def better(direction, a, b):
     return a < b if direction == "minimize" else a > b
 
 def remaining(st):
-    a = st.active_assignment()
+    a = st.active_assignment(agent())
     if not a or not a.get("until"): return None
     return (parse_t(a["until"]) - now()).total_seconds() / 60
 
@@ -142,6 +147,23 @@ def agreement_line(st) -> str:
     if not (nb or nw or g["public_only"]): return "no solution and its declared comparison both have public scores yet"
     return f"local better: public agreed {ab} of {nb} · local worse: public agreed {aw} of {nw} · public-only {g['public_only']}"
 
+def others_line(st) -> str:
+    """Other agents sharing this log: their live assignment and running runs."""
+    import collections
+    me = agent(); latest = {}
+    for x in st.assignments.values():
+        if x.get("by") not in (None, me): latest[x["by"]] = x
+    running = collections.Counter(r["by"] for r in st.runs.values() if r["status"] == "running" and r.get("by") not in (None, me))
+    out = []
+    for by in sorted(set(latest) | set(running)):
+        bits, x = [], latest.get(by)
+        if x:
+            left = (parse_t(x["until"]) - now()).total_seconds() / 60 if x.get("until") else None
+            if left is None or left > 0: bits.append(f"{x['id']} " + (f"{left:.0f} min left" if left is not None else "no time limit"))
+        if running[by]: bits.append(f"{running[by]} run{'s' if running[by] > 1 else ''} running")
+        if bits: out.append(f"{by}: " + ", ".join(bits))
+    return "; ".join(out)
+
 def selftest_stale(st) -> bool:
     """True when tools/ differs from the code the last passing selftest ran on."""
     return not st.selftests or st.selftests[-1].get("tools") != tools_hash()
@@ -173,7 +195,7 @@ def cmd_new(a):
             until = iso(now() + timedelta(minutes=int(m[1]) * (60 if m[2] == "h" else 1)))
         aid = new_id("A")
         append("assign", aid, instruction=text, until=until, kind=a.budget, submissions=a.submissions)
-        print(f"{aid}  until {until or '-'} ({a.budget})  submissions allowed {a.submissions}")
+        print(f"{aid}  until {until or '-'} ({a.budget})  submissions allowed {a.submissions}"); ident(aid)
         return
     q = st.questions.get(a.question) or fail(f"unknown question {a.question}")
     if a.compare and a.compare not in st.solutions: fail(f"unknown solution {a.compare}")
@@ -186,7 +208,7 @@ def cmd_new(a):
              "`ideas --origin review`, one citing a URL, arXiv id or DOI")
     eid = new_id("E")
     append("experiment", eid, q=q["id"], compare=a.compare)
-    print(f"{eid} tests {q['id']} [{q['axis']}]" + (f", compared against {a.compare}" if a.compare else " (exploratory)"))
+    print(f"{eid} tests {q['id']} [{q['axis']}]" + (f", compared against {a.compare}" if a.compare else " (exploratory)")); ident(eid)
     for r in related(st, q["text"], exclude={q["id"]}, n=3): print("  related: " + fmt_q(st, r))
 
 def cmd_ideas(a):
@@ -201,7 +223,7 @@ def cmd_ideas(a):
                origin=a.origin)
         made.append((qid, parts[1]))
     for qid, text in made:
-        print(f"{qid}  {text[:80]}")
+        print(f"{qid}  {text[:80]}"); ident(qid)
         for r in related(st, text, n=2): print("    similar: " + fmt_q(st, r))
 
 def cmd_verdict(a):
@@ -360,9 +382,9 @@ def cmd_close(a):
                run=best_run["id"], code=best_run["code"], protocol=best_run["protocol"],
                protocol_hash=best_run["protocol_hash"], data_hash=best_run["data_hash"], score=best_run.get("score"),
                external=a.external, pretrained=a.pretrained)
-        print(f"  minted {vid} (score {best_run.get('score')})")
+        print(f"  minted {vid} (score {best_run.get('score')})"); ident(vid)
     st = derive(); left = remaining(st)
-    if left is not None: print(f"  assignment: {left:.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment()['kind']})")
+    if left is not None: print(f"  assignment: {left:.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment(agent())['kind']})")
     nxt = next_candidate(st)
     if nxt: print(f"  next open: {nxt}")
 
@@ -402,7 +424,7 @@ def cmd_promote(a):
 def cmd_submit(a):
     st = derive(); p = project(); c = p.get("contest", {})
     v = st.solutions.get(a.solution) or fail(f"unknown solution {a.solution}")
-    asg = st.active_assignment() or fail("no assignment: submissions need the user's authorisation")
+    asg = st.active_assignment(agent()) or fail("no assignment of yours: submissions need the user's authorisation")
     used = sum(1 for s in st.submissions if s.get("assignment") == asg["id"])
     if used >= (asg.get("submissions") or 0): fail(f"assignment {asg['id']} allows {asg.get('submissions') or 0} submissions; {used} used")
     q = c.get("submission_quota")
@@ -418,6 +440,7 @@ def cmd_submit(a):
     sub_mod = __import__(f"{pkg()}.submission", fromlist=["x"]); checks = __import__(f"{pkg()}.evaluation.checks", fromlist=["x"])
     cfg = compose([])
     out = Path(a.file) if a.file else ROOT / "artifacts" / "submissions" / f"{v['id']}_{now():%Y%m%dT%H%M%S}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
     if not a.file:
         sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / v["run"] / "preds_test.csv", ROOT / cfg.data.sample_submission, out)
     else:
@@ -488,8 +511,10 @@ def resources_line():
 
 def cmd_status(a):
     st = derive(); p = project(); c = p.get("contest", {}); env = rlog.env_stamp()
-    asg = st.active_assignment(); left = remaining(st)
+    asg = st.active_assignment(agent()); left = remaining(st)
     print(f"assignment  {asg['id'] + '  ' + (f'{left:.0f} min left' if left is not None else 'no time limit') + '  (' + asg['kind'] + ')' if asg else 'none'}")
+    oth = others_line(st)
+    if oth: print(f"others      {oth}")
     b = st.best()
     if b:
         pub = public_of(st, b)
@@ -517,10 +542,11 @@ def cmd_status(a):
         s0, d0 = parse_t(c["started_at"]), parse_t(c["deadline"])
         if now() >= s0 + 0.9 * (d0 - s0) and not st.finals: print("final       90% of contest time elapsed: nominate with `final V-...`")
     live = [r for r in st.runs.values() if r["status"] == "running"]
-    if live: print("running     " + ", ".join(f"{r['id']}@{r['host']}" for r in live))
+    if live: print("running     " + ", ".join(f"{r['id']}@{r['host']}" + (f" ({r['by']})" if r.get("by") else "") for r in live))
     if selftest_stale(st): print("selftest    tools/ has no passing selftest: `run` refuses until `selftest` passes")
     print(f"resources   {resources_line()}")
-    for n in [n for n in st.notes if n["kind"] == "directive"][-3:]: print(f"directive   {n['text'][:110]}")
+    for n in [n for n in st.notes if n["kind"] == "directive"][-3:]:
+        print("directive   " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:110])
     envn = [n for n in st.notes if n["kind"] == "environment"]
     for n in envn[-3:]:
         print(f"environment {'' if n['env'] == env else '[recheck] '}{n['text'][:100]}")
@@ -628,6 +654,41 @@ def cmd_reconcile(a):
             print(f"{r['id']} was not running: marked failed")
     print(f"reconciled {n} run(s)")
 
+def cmd_worktree(a):
+    """A checkout for a parallel agent: its own code branch, sharing the main checkout's log, runs, data and .venv."""
+    main = rlog.main_root()
+    if main != ROOT: fail("create worktrees from the main checkout")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", a.name): fail("a worktree name uses letters, digits and - _ .")
+    path = main.parent / f"{main.name}-{a.name}"
+    log = main / "research" / "log.jsonl"
+    if subprocess.run(["git", "ls-files", "--error-unmatch", "research/log.jsonl"], cwd=main, capture_output=True).returncode:
+        fail("commit research/log.jsonl in the main checkout first: worktrees share it, so git must already track it")
+    if not path.exists():
+        branch = ([a.name] if git("branch", "--list", a.name).strip() else ["-b", a.name])
+        r = subprocess.run(["git", "worktree", "add", str(path), *branch], cwd=main, capture_output=True, text=True)
+        if r.returncode: fail("git worktree add failed: " + r.stderr.strip()[-300:])
+    # the shared paths are links inside the worktree; keep them out of git whatever the project's .gitignore says
+    # (excludes never touch tracked files, so the main checkout's tracked log is unaffected)
+    excl = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "info" / "exclude"
+    have = excl.read_text().splitlines() if excl.exists() else []
+    missing = [x for x in ("/artifacts", "/data/raw", "/.venv", "/research/log.jsonl") if x not in have]
+    if missing: excl.parent.mkdir(parents=True, exist_ok=True); excl.write_text("\n".join(have + missing) + "\n")
+    for rel, target in {"research/log.jsonl": log, "artifacts": main / "artifacts", "data/raw": main / "data" / "raw",
+                        ".venv": main / ".venv"}.items():
+        if rel == ".venv" and not target.exists(): continue
+        if rel in ("artifacts", "data/raw"): target.mkdir(parents=True, exist_ok=True)
+        dst = path / rel
+        if dst.is_symlink():
+            if dst.resolve() == target.resolve(): continue
+            dst.unlink()
+        elif dst.exists():
+            if rel != "research/log.jsonl": fail(f"{dst} exists and is not a link to the main checkout; move it away first")
+            # the branch's checked-out copy of the log gives way to the shared one; git stops tracking changes to it here
+            subprocess.run(["git", "update-index", "--skip-worktree", rel], cwd=path, capture_output=True); dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True); dst.symlink_to(target)
+    print(f"worktree {path} (branch {a.name}): its own code; log, runs, data and .venv shared with {main}"); ident(path)
+    print(f"  start an agent there: ./launch.sh attended opus --worktree {a.name}   (or cd there and start any agent)")
+
 def cmd_selftest(a):
     h = tools_hash()
     rc = subprocess.call([sys.executable, str(ROOT / "tools" / "selftest" / "run.py")])
@@ -641,13 +702,16 @@ def main():
     ap = argparse.ArgumentParser(prog="research.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     x = sp.add_parser("ideas"); x.add_argument("--origin", default="agent", choices=["agent", "user", "review"])
+    x.add_argument("-q", "--quiet", action="store_true", help="print only the new IDs")
     x = sp.add_parser("new"); x.add_argument("kind", choices=["A", "E"]); x.add_argument("question", nargs="?")
+    x.add_argument("-q", "--quiet", action="store_true", help="print only the new ID")
     x.add_argument("--compare"); x.add_argument("--until"); x.add_argument("--budget", default="target", choices=["target", "cap"])
     x.add_argument("--submissions", type=int, default=0)
     x = sp.add_parser("run"); x.add_argument("experiment"); x.add_argument("--script", action="store_true")
     x.add_argument("--base", metavar="R-ID", help="post-process this run's predictions (with --script; the CLI scores the result)")
     x.add_argument("rest", nargs="*", help="config overrides, best given after --")
     x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", required=True, choices=VERDICTS)
+    x.add_argument("-q", "--quiet", action="store_true", help="print only the minted solution ID")
     x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")
     x = sp.add_parser("verdict"); x.add_argument("question"); x.add_argument("--value", required=True, choices=VERDICTS)
     x.add_argument("--evidence", nargs="*")
@@ -663,11 +727,15 @@ def main():
     x = sp.add_parser("show"); x.add_argument("id")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
     sp.add_parser("report"); sp.add_parser("brief"); sp.add_parser("reconcile"); sp.add_parser("selftest")
+    x = sp.add_parser("worktree", help="a checkout for a parallel agent"); x.add_argument("name")
+    x.add_argument("-q", "--quiet", action="store_true", help="print only the worktree path")
     argv = sys.argv[1:]                 # options may follow the ID; only what comes after -- is a config override
     argv, extra = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     a = ap.parse_args(argv)
     if hasattr(a, "rest"): a.rest = list(a.rest) + extra
     elif extra: fail(f"{a.cmd} takes no config overrides")
+    if getattr(a, "quiet", False):
+        global QUIET; QUIET = True; sys.stdout = open(os.devnull, "w")
     if a.cmd == "new" and a.kind == "E" and not a.question: fail("new E needs a question: new E Q-XXXXXX")
     globals()[f"cmd_{a.cmd}"](a)
 

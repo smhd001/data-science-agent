@@ -1,5 +1,5 @@
 """Self-test: the whole lifecycle on a synthetic contest, in a throwaway copy of this repository."""
-import json, re, shutil, subprocess, sys, tempfile, textwrap
+import json, os, re, shutil, subprocess, sys, tempfile, textwrap
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2]
@@ -71,8 +71,10 @@ def main():
     }.items():
         p = repo / "configs" / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
 
-    def rs(*args, stdin=""):
-        p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=repo, input=stdin, capture_output=True, text=True)
+    def rs(*args, stdin="", cwd=None, agent=None):
+        env = {**os.environ, **({"RESEARCH_AGENT": agent} if agent else {})}
+        p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=cwd or repo, input=stdin, capture_output=True,
+                           text=True, env=env)
         return p.returncode, p.stdout + p.stderr
     def git(*args): subprocess.run(["git", *args], cwd=repo, capture_output=True)
     def ids(out, prefix): return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
@@ -90,6 +92,16 @@ def main():
 
     rc, out = rs("new", "A", "--until", "+60m", "--submissions", "2", stdin="Self-test: find the best model in an hour.")
     check("assignment created", rc == 0, out)
+    a1 = ids(out, "A")[0]
+    log = repo / "research" / "log.jsonl"
+    by = json.loads(log.read_text().strip().splitlines()[-1]).get("by", "")
+    check("events record who wrote them (worktree/program)", re.fullmatch(r"main/(claude|codex|user)", by) is not None, by)
+    rs("new", "A", "--until", "+30m", "--submissions", "1", stdin="Another agent's task.", agent="other")
+    rs("note", "--kind", "directive", stdin="A standing note from another agent.", agent="other")
+    rc, st = rs("status")
+    check("status shows your own assignment, not the latest anyone created", f"assignment  {a1}" in st, st)
+    check("status shows other agents in one line", re.search(r"others +other: A-", st) is not None, st)
+    check("directives show their author", "[other] A standing note" in st, st)
     rc, out = rs("ideas", stdin=textwrap.dedent("""\
         model | Constant median baseline
         model | Linear model draft
@@ -102,7 +114,9 @@ def main():
     qc, ql, qh, qk, qt1, qt2 = q
 
     # --- runs need a passing selftest of the current tools/ (this copy records one, as `selftest` does on a pass)
-    rc, out = rs("new", "E", qc); e0 = ids(out, "E")[0]
+    rc, out = rs("new", "E", qc, "--quiet"); e0 = out.strip()
+    check("--quiet prints only the new ID", re.fullmatch(r"E-[2-9A-Z]{6}", e0) is not None, out)
+    rc, out = rs("new", "E", "Q-NONEXX", "--quiet"); check("--quiet still shows refusals", rc != 0 and "REFUSED" in out, out)
     rc, out = rs("run", e0, "--", "model=constant")
     check("`run` refuses before a passing selftest is recorded", rc != 0 and "selftest" in out, out)
     subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'tools'); import rlog; "
@@ -206,7 +220,8 @@ def main():
 
     # --- submission and quota
     best = vt if promoted else vh
-    rc, out = rs("submit", best, "--check"); check("submit --check passes", rc == 0, out)
+    shutil.rmtree(repo / "artifacts" / "submissions")
+    rc, out = rs("submit", best, "--check"); check("submit --check passes, creating its folder", rc == 0, out)
     rs("submit", best); rs("score", best, "--public", "62.5")
     rs("submit", vh); rc, out = rs("score", vh, "--public", "64.0")
     rc, st = rs("status"); check("agreement is derived from declared comparisons", "local better: public agreed 1 of 1" in st, st)
@@ -269,8 +284,23 @@ def main():
     out = rs("show", vm)[1]
     check("close mints from the primary protocol's run, not the lowest score across protocols", "protocol=proto-001" in out, out)
 
+    # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
+    rc, out = rs("worktree", "side")
+    check("worktree refuses, creating nothing, until git tracks the log", rc != 0 and "commit research/log.jsonl" in out
+          and not (repo.parent / "repo-side").exists(), out)
+    git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"); git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "log")
+    rc, out = rs("worktree", "side", "--quiet"); wt = Path(out.strip())
+    check("worktree creates a checkout linked to the shared log and runs",
+          rc == 0 and wt.is_dir() and (wt / "research" / "log.jsonl").resolve() == log.resolve()
+          and (wt / "artifacts").resolve() == (repo / "artifacts").resolve(), out)
+    gst = subprocess.run(["git", "status", "--porcelain"], cwd=wt, capture_output=True, text=True).stdout
+    check("the worktree's git status stays clean", gst.strip() == "", gst)
+    rc, out = rs("ideas", stdin="data | An idea from the side worktree\n", cwd=wt)
+    check("events from the worktree land in the one log, tagged with its identity",
+          "An idea from the side worktree" in log.read_text() and '"by":"side/' in log.read_text(), out)
+    rc, st = rs("status", cwd=wt); check("status in the worktree shows the shared best", vp in st, st)
+
     # --- corrections and integrity
-    log = repo / "research" / "log.jsonl"
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)
     rc, out = rs("amend", run_end["id"], "--set", "score=0", stdin="try to rewrite a score")
     check("a run's score cannot be amended", rc != 0 and "cannot be amended" in out, out)
