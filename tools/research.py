@@ -239,23 +239,62 @@ def cmd_note(a):
 
 
 # --------------------------------------------------------------------- running
+def data_identity(manifest: dict, files) -> str | None:
+    """The data a config uses: its files' content hashes from the manifest (roles and reasons don't change it)."""
+    entries = (manifest or {}).get("files") or {}
+    used = sorted(f for f in files if f in entries)
+    if not used: return None
+    for f in used:
+        p = ROOT / "data" / "raw" / f
+        if p.exists() and entries[f].get("bytes") not in (None, p.stat().st_size):
+            fail(f"data/raw/{f} changed since the manifest was built: run `manifest`")
+    return rlog.short_hash(json.dumps([(f, entries[f].get("hash")) for f in used]).encode())
+
 def validity(st, cfg, overrides, proto, data_hash):
-    if any(v["protocol_hash"] == proto["hash"] and v["data_hash"] == data_hash for v in st.validity): return
-    print(f"validity check for {proto['id']} on this data (first use)...")
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-    out = subprocess.run([sys.executable, "-m", f"{pkg()}.evaluation.validity", *overrides], cwd=ROOT, env=env,
-                         capture_output=True, text=True)
-    if out.returncode: fail("validity check crashed:\n" + out.stderr[-1500:])
-    res = json.loads(out.stdout.strip().splitlines()[-1])
-    append("validity", None, protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, **res)
-    known = {q["text"] for q in st.questions.values()}
-    for f in res["findings"]:
-        if f["text"] not in known:
-            append("question", new_id("Q"), text=f["text"], axis=f["axis"], source=None, origin="protocol-check")
-    top = sorted(res["features"].items(), key=lambda kv: -kv[1]["protocol"])[:4]
-    print("  most different, validation vs test (protocol | random holdout):")
-    for c, f in top: print(f"    {c:20s} {f['protocol']:.2f} | {f['random']:.2f}" + (f"  target rho {f['target_rho']}" if "target_rho" in f else ""))
-    print(f"  {len(res['findings'])} finding(s) became questions")
+    """The validity check, once per protocol and data; a lock keeps concurrent runs from repeating it."""
+    import fcntl
+    seen = lambda s: any(v["protocol_hash"] == proto["hash"] and v["data_hash"] == data_hash for v in s.validity)
+    if seen(st): return
+    lock = ROOT / "artifacts" / ".validity.lock"; lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        st = derive()
+        if seen(st): return
+        print(f"validity check for {proto['id']} on this data (first use)...")
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+        out = subprocess.run([sys.executable, "-m", f"{pkg()}.evaluation.validity", *overrides], cwd=ROOT, env=env,
+                             capture_output=True, text=True)
+        if out.returncode: fail("validity check crashed:\n" + out.stderr[-1500:])
+        res = json.loads(out.stdout.strip().splitlines()[-1])
+        append("validity", None, protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, **res)
+        known = {q.get("finding") for q in st.questions.values()} | {q["text"] for q in st.questions.values()}
+        new = [f for f in res["findings"] if f["key"] not in known and f["text"] not in known]
+        for f in new:            # one question per issue, however many protocols find it
+            append("question", new_id("Q"), text=f["text"], axis=f["axis"], source=None, origin="protocol-check",
+                   finding=f["key"], severity=f["severity"], protocol=proto["id"])
+    sm = res.get("summary", {}); adv = sm.get("adversarial") or {}
+    print("  " + "  ".join(x for x in (f"adversarial AUC {adv.get('protocol')} (random holdout {adv.get('random')})" if adv else "",
+                                     f"test thinning {sm['thinning']}" if "thinning" in sm else "",
+                                     f"target drift {sm['drift']}" if "drift" in sm else "") if x))
+    for f in sorted(res["findings"], key=lambda f: f["severity"] != "high")[:6]: print(f"  [{f['severity']}] {f['text'][:120]}")
+    print(f"  {len(res['findings'])} finding(s); {len(new)} new question(s)")
+
+def cmd_validity(a):
+    """Run the validity check for protocols on demand and compare them: which holdout looks most like test?"""
+    import yaml
+    pids = a.protocols or sorted(p.stem for p in protocol_path("x").parent.glob("*.yaml"))
+    mp = ROOT / "data" / "manifests" / "dataset.yaml"
+    manifest = yaml.safe_load(mp.read_text()) if mp.exists() else {}
+    rows = []
+    for pid in pids:
+        ov = list(a.rest) + [f"protocol={pid}"]; cfg = compose(ov); proto = protocol(pid)
+        dh = data_identity(manifest, list(cfg.data.get("files", [])))
+        validity(derive(), cfg, ov, proto, dh)
+        ev = [v for v in derive().validity if v["protocol_hash"] == proto["hash"] and v["data_hash"] == dh][-1]
+        adv = (ev.get("summary") or {}).get("adversarial") or {}; fs = ev.get("findings", [])
+        rows.append((pid, adv.get("protocol"), adv.get("random"), sum(f["severity"] == "high" for f in fs), len(fs)))
+    print("\nprotocol      holdout-vs-test AUC  random-vs-test AUC  findings (high)   lower AUC = holdout more like test")
+    for pid, x, y, hi, n in rows: print(f"{pid:13s} {str(x):>19s}  {str(y):>18s}  {n:>8d} ({hi})")
 
 def score_run(rdir: Path, proto: dict, ref_ids=None, bdir: Path | None = None) -> dict:
     """Score a run from the files it wrote (the run contract): oof.csv (id, fold, y, pred or pred_<class>...) and
@@ -289,6 +328,18 @@ def score_run(rdir: Path, proto: dict, ref_ids=None, bdir: Path | None = None) -
     folds = oof["fold"].to_numpy()
     m = {"score": total, "blocks": parts, "alignment": "ok",
          "per_fold": {int(k): metrics.score(proto["metric"], y[folds == k], p[folds == k])[0] for k in sorted(set(folds))}}
+    # prediction drift: do test predictions sit where the validation predictions do?
+    if task == "regression":
+        po, pt = np.sort(p), np.sort(test[pcols[0]].to_numpy(float)); v = np.r_[po, pt]
+        ks = float(np.max(np.abs(np.searchsorted(po, v, "right") / len(po) - np.searchsorted(pt, v, "right") / len(pt))))
+        ratio = float(np.median(pt) / np.median(po)) if np.median(po) else None
+        m["drift"] = {"median_ratio": None if ratio is None else round(ratio, 3), "ks": round(ks, 3),
+                      "notable": ks >= 0.2 or (ratio is not None and not 0.8 <= ratio <= 1.25)}
+    else:
+        pt = (np.column_stack([1 - test["pred"], test["pred"]]) if pcols == ["pred"] else test[[f"pred_{c}" for c in classes]].to_numpy(float))
+        share = lambda P: np.bincount(P.argmax(1), minlength=P.shape[1]) / len(P)
+        gap = float(np.max(np.abs(share(pt) - share(p))))
+        m["drift"] = {"class_share_gap": round(gap, 3), "notable": gap >= 0.1}
     if bdir:
         boof = pd.read_csv(bdir / "oof.csv")
         m["public_only"] = bool(list(boof.columns) == list(oof.columns) and len(boof) == len(oof)
@@ -329,7 +380,7 @@ def cmd_run(a):
         manifest = yaml.safe_load(manifest_path.read_text()) if manifest_path.exists() else {}
         ok, msg = mod("evaluation.checks").data_usage(manifest, list(cfg.data.get("files", [])))
         if not ok: fail(f"data usage: {msg}")
-        data_hash = hash_file(manifest_path) if manifest_path.exists() else None
+        data_hash = data_identity(manifest, list(cfg.data.get("files", [])))
         validity(st, cfg, overrides, proto, data_hash)
     ref_ids = None
     if base:
@@ -368,6 +419,9 @@ def cmd_run(a):
     print(f"{rid} {status} in {time.time() - t0:.0f}s" + (f"  score {m['score']:.5f}" if m.get("score") is not None else "")
           + (f"  public-only (validation predictions unchanged from {base['id']})" if m.get("public_only") else ""))
     if status == "failed": print(f"  error: {m.get('alignment') if rc == 0 else f'exit {rc}'}")
+    if (m.get("drift") or {}).get("notable"):
+        print("  note: test predictions sit elsewhere than validation predictions: "
+              + ", ".join(f"{k} {v}" for k, v in m["drift"].items() if k != "notable"))
     for line in tail[-(2 if status == "succeeded" else 4):]: print("  " + line[:150])
     print(f"  full log: artifacts/runs/{rid}/log.txt")
     if status == "failed": sys.exit(1)
@@ -571,6 +625,11 @@ def cmd_status(a):
     live = [r for r in st.runs.values() if r["status"] == "running"]
     if live: print("running     " + ", ".join(f"{r['id']}@{r['host']}" + (f" ({r['by']})" if r.get("by") else "") for r in live))
     if selftest_stale(st): print("selftest    tools/ has no passing selftest: `run` refuses until `selftest` passes")
+    open_f = [q for q in st.questions.values() if q.get("origin") == "protocol-check" and not q["verdicts"]]
+    if open_f:
+        mine = [q for q in open_f if q.get("protocol") in (p.get("primary_protocol"), None)] or open_f
+        high = [q for q in mine if q.get("severity") == "high"]; top = (high or mine)[0]
+        print(f"validity    {len(mine)} open finding(s), {len(high)} high: {top['id']} {top['text'][:90]}")
     print(f"resources   {resources_line()}")
     for n in [n for n in st.notes if n["kind"] == "directive"][-3:]:
         print("directive   " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:110])
@@ -643,6 +702,9 @@ def cmd_brief(a):
         q = st.questions[qid]; v = q["verdicts"][-1]
         out.append(f"- {qid} [{q['axis']}] {q['text'][:110]} (rejected {v['t'][:10]}: {v.get('reason', '')[:120]})")
     if not st.retest_candidates(): out.append("none")
+    out += ["", "## Open validity findings"]
+    vf = [q for q in st.questions.values() if q.get("origin") == "protocol-check" and not q["verdicts"]]
+    out += [f"- {q['id']} [{q.get('severity', '?')}] {q['text'][:150]}" for q in sorted(vf, key=lambda q: q.get("severity") != "high")] or ["none"]
     out += ["", "## Open questions (newest first)"]
     out += [f"- {q['id']} [{q['axis']}] {q['text'][:110]}" for q in [q for q in st.questions.values() if not q["verdicts"]][-10:][::-1]] or ["none"]
     print("\n".join(out))
@@ -754,6 +816,8 @@ def main():
     x = sp.add_parser("show"); x.add_argument("id")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
     sp.add_parser("report"); sp.add_parser("brief"); sp.add_parser("reconcile"); sp.add_parser("selftest")
+    x = sp.add_parser("validity", help="run or compare the validity check per protocol")
+    x.add_argument("protocols", nargs="*"); x.set_defaults(rest=[])
     x = sp.add_parser("worktree", help="a checkout for a parallel agent"); x.add_argument("name")
     x.add_argument("-q", "--quiet", action="store_true", help="print only the worktree path")
     argv = sys.argv[1:]                 # options may follow the ID; only what comes after -- is a config override

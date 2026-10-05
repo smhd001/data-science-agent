@@ -159,6 +159,9 @@ def main():
     check("finds the vocabulary reset (sev -> data question)", "`sev`" in st and "[data]" in st, st)
     check("finds the trend (created -> target/loss question)", "`created`" in st and "[target/loss]" in st, st)
     check("does not flag the split key as a broken feature", "Drop or re-encode `created`" not in st, st)
+    check("finds the coverage ramp (qty -> data question)", "`qty`" in st and "coverage" in st, st)
+    check("finds the test set thinning at its end (-> target/loss question)", "cutoff?" in st, st)
+    check("status shows open validity findings", re.search(r"(?m)^validity +\d+ open finding", st) is not None, st)
     qtrend = next((l.split()[0] for l in st.splitlines() if "`created`" in l and "target/loss" in l), None)
     if qtrend is None:      # keep going so later checks still report; the trend check above already failed
         qtrend = ids(rs("ideas", stdin="target/loss | Model the trend in created\n")[1], "Q")[0]
@@ -168,6 +171,15 @@ def main():
     rc, out = rs("run", e0, "--", "model=constant")
     check("dirty src/ blocks `run`", rc != 0 and "uncommitted" in out, out)
     git("checkout", "--", str(f))
+
+    # --- the check runs once per protocol and data: a manifest note doesn't re-run it; `validity` compares protocols
+    mf = repo / "data" / "manifests" / "dataset.yaml"; m = yaml.safe_load(mf.read_text())
+    m["files"]["train.csv"]["reason"] = "the synthetic training rows"; mf.write_text(yaml.safe_dump(m))
+    rc, out = rs("run", e0, "--", "model=constant")
+    check("editing the manifest's notes does not re-run the validity check", rc == 0 and "validity check for" not in out, out)
+    rc, out = rs("validity", "proto-001", "proto-002")
+    check("`validity` runs and compares protocols on demand", rc == 0 and "holdout-vs-test AUC" in out
+          and re.search(r"(?m)^proto-002 ", out) is not None, out)
 
     # --- changed framework code blocks runs until the selftest passes again
     tf = repo / "tools" / "rlog.py"; original = tf.read_text(); tf.write_text(original + "\n# changed\n")
@@ -349,6 +361,8 @@ def main():
     rid = re.search(r"(R-[2-9A-Z]{6}) succeeded", out)
     folds = json.loads((repo / "artifacts" / "runs" / rid.group(1) / "metrics.json").read_text())["per_fold"] if rid else {}
     check("rolling time folds: three folds, each trained on earlier rows", rc == 0 and len(folds) == 3, out)
+    drift = json.loads((repo / "artifacts" / "runs" / rid.group(1) / "metrics.json").read_text()).get("drift", {}) if rid else {}
+    check("runs record how test predictions sit against validation predictions", "ks" in drift and "median_ratio" in drift, str(drift))
     egb = rs("new", "E", qgb, "--quiet")[1].strip()
     for m in ("lgbm", "xgb", "catboost"):
         rc, out = rs("run", egb, "--", f"model={m}"); check(f"model={m} runs", rc == 0, out)
