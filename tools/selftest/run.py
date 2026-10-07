@@ -69,6 +69,11 @@ def main():
           unselected_default: best_public
           public_scale: 100
           public_noise: null
+          upload:
+            via: manual
+            command: null
+            competition: null
+            url: null
           external_data_allowed: false
           pretrained_allowed: true
         max_concurrent_runs: 2
@@ -100,8 +105,8 @@ def main():
     }.items():
         p = repo / "configs" / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
 
-    def rs(*args, stdin="", cwd=None, agent=None):
-        env = {**os.environ, **({"RESEARCH_AGENT": agent} if agent else {})}
+    def rs(*args, stdin="", cwd=None, agent=None, extra_env=None):
+        env = {**os.environ, **({"RESEARCH_AGENT": agent} if agent else {}), **(extra_env or {})}
         p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=cwd or repo, input=stdin, capture_output=True,
                            text=True, env=env)
         return p.returncode, p.stdout + p.stderr
@@ -286,7 +291,7 @@ def main():
     rc, out = rs("run", ep1, "--base", base_run, "--script", stdin=scale_test)
     check("--base run with untouched OOF is public-only, at the base's score",
           rc == 0 and "public-only" in out and score_in(out) == round(score_in(rs("show", best)[1]), 5), out)
-    rc, out = rs("run", ep2, "--base", base_run, "--script", stdin=scale_test + textwrap.dedent("""\
+    rc, out = rs("run", ep2, "--base", base_run, "--script", stdin=scale_test.replace("*= 0.9", "*= 0.8") + textwrap.dedent("""\
         f = pd.read_csv(f"{b}/oof.csv"); f["pred"] = 1.0; f.to_csv(f"{o}/oof.csv", index=False)
         """))
     check("--base run that changes OOF gets a new score from the CLI",
@@ -366,6 +371,57 @@ def main():
     egb = rs("new", "E", qgb, "--quiet")[1].strip()
     for m in ("lgbm", "xgb", "catboost"):
         rc, out = rs("run", egb, "--", f"model={m}"); check(f"model={m} runs", rc == 0, out)
+
+    # --- uploads: a command adapter, the kaggle preset, a queue for an uploader agent; duplicates, withdraw, late results
+    setting("submission_quota", 20); Q = repo / "artifacts" / "submit_queue"
+    rs("new", "A", "--until", "+60m", "--submissions", "8", stdin="Self-test: upload through the adapters.")
+    (repo / "fake_upload.py").write_text("import datetime, json, sys\nprint('uploading', sys.argv[1])\n"
+        "print(json.dumps({'status': 'scored', 'public': 63.3, 'uploaded_at': "
+        "datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}))\n")
+    setting("via", "command"); setting("command", f'"{sys.executable} fake_upload.py {{file}}"')
+    rc, out = rs("submit", v0)
+    check("command adapter: submit uploads and records the score", rc == 0 and f"{v0} public 63.3" in out, out)
+    rc, out = rs("submit", vh)
+    check("predictions identical to an earlier submission are refused", rc != 0 and "same predictions" in out, out)
+    rc, out = rs("submit", vh, "--again")
+    check("--again allows a deliberate duplicate", rc == 0 and f"{vh} public 63.3" in out, out)
+    fb = repo / "fakebin"; fb.mkdir(); (fb / "kaggle").write_text(textwrap.dedent("""\
+        #!/usr/bin/env python3
+        import os, sys
+        state = os.path.join(os.path.dirname(os.path.abspath(__file__)), "message.txt")
+        if sys.argv[1:3] == ["competitions", "submit"]:
+            open(state, "w").write(sys.argv[sys.argv.index("-m") + 1]); print("Successfully submitted")
+        elif sys.argv[1:3] == ["competitions", "submissions"]:
+            print("fileName,date,description,status,publicScore,privateScore")
+            print("sub.csv,2026-10-05 12:00:00," + open(state).read() + ",SubmissionStatus.COMPLETE,61.2,")
+        """)); (fb / "kaggle").chmod(0o755)
+    setting("via", "kaggle"); setting("competition", "demo-contest")
+    rc, out = rs("submit", vl, extra_env={"PATH": f"{fb}:{os.environ.get('PATH', '')}"})
+    check("kaggle adapter: uploads and reads the public score", rc == 0 and f"{vl} public 61.2" in out, out)
+    setting("via", "queue")
+    rc, out = rs("submit", vk); m1 = re.search(r"queued (\S+)", out); n1 = m1.group(1) if m1 else "?"
+    check("queue: submit leaves the file for the uploader", rc == 0 and (Q / "pending" / f"{n1}.csv").exists(), out)
+    rc, out = rs("withdraw", vk, stdin="Not worth a slot.")
+    check("withdraw removes a file the uploader hasn't taken", rc == 0 and not (Q / "pending" / f"{n1}.csv").exists(), out)
+    rc, out = rs("submit", vx); m2 = re.search(r"queued (\S+)", out); n2 = m2.group(1) if m2 else "?"
+    for ext in ("csv", "json"):                                  # the uploader starts on it
+        if (Q / "pending" / f"{n2}.{ext}").exists(): (Q / "pending" / f"{n2}.{ext}").rename(Q / "taken" / f"{n2}.{ext}")
+    rc, out = rs("withdraw", vx, stdin="Too late.")
+    check("withdraw refuses once the uploader has the file", rc != 0 and "with the uploader" in out, out)
+    (Q / "results" / f"{n2}.json").write_text(json.dumps({"name": n2, "status": "scored", "public": 60.0, "uploaded_at": "2026-01-01T00:00:00Z"}))
+    rc, out = rs("collect")
+    check("collect records the uploader's result", rc == 0 and f"{vx} public 60.0" in out, out)
+    rc, out = rs("submit", vcl); m3 = re.search(r"queued (\S+)", out); n3 = m3.group(1) if m3 else "?"
+    rs("withdraw", vcl, stdin="Changed my mind.")
+    (Q / "results" / f"{n3}.json").write_text(json.dumps({"name": n3, "status": "scored", "public": 59.5}))   # uploaded anyway
+    rc, out = rs("collect")
+    check("a late result clears the withdrawal: the platform is the source of truth", rc == 0 and "withdrawal cleared" in out, out)
+    rc, out = rs("uploader-prompt")
+    check("uploader-prompt gives a ready prompt with the queue and its protocol", rc == 0 and "PROTOCOL.md" in out and "submit_queue" in out, out)
+    qev = next(json.loads(l)["id"] for l in log.read_text().splitlines() if l.strip().startswith("{") and '"type":"question"' in l)
+    rc, out = rs("amend", qev, "--set", "axis=nonsense", stdin="a typo")
+    check("amend refuses a value outside a field's choices", rc != 0 and "must be one of" in out, out)
+    setting("via", "manual")
 
     # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
     rc, out = rs("worktree", "side")

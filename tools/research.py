@@ -8,7 +8,7 @@ Free text (instructions, ideas, reasons) is read from stdin through a quoted her
 """
 from __future__ import annotations
 
-import argparse, json, os, platform, re, resource, shutil, socket, subprocess, sys, time
+import argparse, hashlib, json, os, platform, re, resource, shutil, socket, subprocess, sys, time
 from datetime import timedelta
 from pathlib import Path
 
@@ -497,49 +497,197 @@ def cmd_promote(a):
 
 
 # --------------------------------------------------------------------- contest
+QUEUE = ROOT / "artifacts" / "submit_queue"
+UPLOAD_VIA = ("manual", "command", "kaggle", "queue")
+
+def queue_dir() -> Path:
+    """The hand-off to uploaders (tools/uploaders/QUEUE.md): pending -> taken -> results -> done."""
+    for d in ("pending", "taken", "results", "done"): (QUEUE / d).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "tools" / "uploaders" / "QUEUE.md", QUEUE / "PROTOCOL.md")
+    return QUEUE
+
+def next_slot(times, q: int, win: timedelta, t0):
+    """The earliest time >= t0 at which one more upload keeps at most q in any rolling window: after every scheduled
+    one, and a window (plus 30 s for the platform's clock) after the q-th most recent."""
+    times = sorted(times); slot = t0
+    if times and times[-1] > slot: slot = times[-1] + timedelta(minutes=1)
+    if len(times) >= q: slot = max(slot, times[len(times) - q] + win + timedelta(seconds=30))
+    return slot
+
+def content_hash(df) -> str:
+    """Identity of a submission's predictions: its values, not its bytes (row order and float formatting don't count)."""
+    import pandas as pd
+    d = df.sort_values(df.columns[0]).reset_index(drop=True)
+    num = d.select_dtypes("number").columns; d[num] = d[num].astype(float).round(9)
+    return rlog.short_hash(pd.util.hash_pandas_object(d, index=False).to_numpy().tobytes())
+
+def enqueue(ev: dict, out: Path, not_before) -> str:
+    q = queue_dir()
+    seen = [int(f.name[:4]) for d in ("pending", "taken", "done") for f in (q / d).glob("*.json") if f.name[:4].isdigit()]
+    name = f"{max(seen, default=0) + 1:04d}_{out.stem}"            # filename order is upload order
+    shutil.copyfile(out, q / "pending" / f"{name}.csv")
+    (q / "pending" / f"{name}.json").write_text(json.dumps({
+        "name": name, "v": ev["v"], "submission": ev["id"], "file": f"{name}.csv", "recorded_at": ev["t"],
+        "not_before_utc": ev.get("not_before"), "sha256": hashlib.sha256(out.read_bytes()).hexdigest()}))
+    return name
+
+def run_adapter(name: str, up: dict):
+    """A local adapter (`command`, or the `kaggle` preset): take the pending file, upload it, write its result."""
+    import shlex
+    q = queue_dir()
+    for ext in ("csv", "json"): (q / "pending" / f"{name}.{ext}").rename(q / "taken" / f"{name}.{ext}")
+    if up.get("via") == "kaggle":
+        if not up.get("competition"): fail("set contest.upload.competition (the Kaggle competition slug) in research/project.md")
+        cmd = (f"{shlex.quote(sys.executable)} tools/uploaders/kaggle.py {{file}} --message {{message}} "
+               f"--competition {shlex.quote(str(up['competition']))} --wait-minutes {up.get('wait_minutes', 30)}")
+    else:
+        cmd = up.get("command") or fail("set contest.upload.command in research/project.md")
+    print(f"uploading {name} ...", flush=True)
+    r = subprocess.run(cmd.format(file=shlex.quote(str(q / "taken" / f"{name}.csv")), message=shlex.quote(name)),
+                       shell=True, cwd=ROOT, capture_output=True, text=True)
+    try: res = json.loads(r.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError): res = {"status": "failed", "message": (r.stderr or r.stdout).strip()[-300:] or f"exit {r.returncode}"}
+    if r.returncode and res.get("status") != "failed": res = {"status": "failed", "message": res.get("message") or f"exit {r.returncode}"}
+    (q / "results" / f"{name}.json").write_text(json.dumps({**res, "name": name}))
+
+def collect_results() -> int:
+    """Turn uploader results into log events; return how many were recorded."""
+    q = queue_dir(); n = 0
+    scale = project().get("contest", {}).get("public_scale", 1)
+    for f in sorted((q / "results").glob("*.json")):
+        try: r = json.loads(f.read_text())
+        except ValueError: print(f"skip {f.name}: not JSON"); continue
+        name = r.get("name") or f.stem
+        man = next((json.loads(m.read_text()) for m in (q / "taken" / f"{name}.json", q / "pending" / f"{name}.json",
+                    q / "done" / f"{name}.json", q / "done" / f"{name}.withdrawn.json") if m.exists()), {})
+        st = derive(); sub = next((x for x in st.submissions if x["id"] == man.get("submission")), None)
+        if sub is None: print(f"skip {f.name}: no recorded submission matches it"); continue
+        status = r.get("status")
+        if status == "scored" and r.get("public") is not None:
+            append("score", None, v=sub["v"], submission=sub["id"], public=float(r["public"]), public_norm=float(r["public"]) / scale,
+                   uploaded_at=r.get("uploaded_at"), via="queue")
+            print(f"{sub['v']} public {r['public']}" + ("  (it had been withdrawn, but the platform scored it: withdrawal cleared)"
+                                                       if sub.get("withdrawn") else ""))
+        elif status in ("uploaded", "failed"):
+            append("upload", None, v=sub["v"], submission=sub["id"], status=status, uploaded_at=r.get("uploaded_at"),
+                   message=str(r.get("message") or "")[:300])
+            print(f"{sub['v']} {status}" + (f": {r.get('message')}" if r.get("message") else "; score pending"))
+        else:
+            print(f"skip {f.name}: unknown status {status!r}"); continue
+        f.rename(q / "done" / f"{name}.{status}.json"); n += 1
+        if status != "uploaded":                 # final: the taken files are done too
+            for ext in ("csv", "json"):
+                if (q / "taken" / f"{name}.{ext}").exists(): (q / "taken" / f"{name}.{ext}").rename(q / "done" / f"{name}.{ext}")
+    return n
+
 def cmd_submit(a):
-    st = derive(); p = project(); c = p.get("contest", {})
+    st = derive(); p = project(); c = p.get("contest", {}); up = c.get("upload") or {"via": "manual"}
+    via = up.get("via", "manual")
+    if via not in UPLOAD_VIA: fail(f"contest.upload.via is {via!r}; one of {', '.join(UPLOAD_VIA)}")
     v = st.solutions.get(a.solution) or fail(f"unknown solution {a.solution}")
     asg = st.active_assignment(agent()) or fail("no assignment of yours: submissions need the user's authorisation")
-    used = sum(1 for s in st.submissions if s.get("assignment") == asg["id"])
+    used = sum(1 for s in st.submissions if s.get("assignment") == asg["id"] and not s.get("withdrawn") and not s.get("failed"))
     if used >= (asg.get("submissions") or 0): fail(f"assignment {asg['id']} allows {asg.get('submissions') or 0} submissions; {used} used")
-    q = c.get("submission_quota")
+    q, not_before = c.get("submission_quota"), None
     if q:
-        inwin = st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False))
-        if len(inwin) >= q:
-            reset = parse_t(min(s["t"] for s in inwin)) + timedelta(hours=c.get("quota_window_hours", 24))
-            fail(f"contest quota {q} per {c.get('quota_window_hours', 24)}h used; next slot {iso(reset)}")
+        win = timedelta(hours=c.get("quota_window_hours", 24))
+        slot = next_slot([parse_t(rlog.upload_t(s)) for s in st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False))],
+                         q, win, now())
+        if slot > now() + timedelta(seconds=5):
+            if via != "queue": fail(f"contest quota {q} per {c.get('quota_window_hours', 24)}h used; next slot {iso(slot)}")
+            if asg.get("until") and slot > parse_t(asg["until"]): fail(f"the next free slot {iso(slot)} is after assignment {asg['id']} ends")
+            not_before = iso(slot)
     if st.suspect(v["id"]): fail(f"{v['id']} is suspect")
     if v.get("external") and not c.get("external_data_allowed", False): fail("this solution uses external data; the rules forbid it")
     if v.get("pretrained") and not c.get("pretrained_allowed", True): fail("this solution uses pretrained weights; the rules forbid it")
-    sys.path.insert(0, str(ROOT / "src"))
-    sub_mod = __import__(f"{pkg()}.submission", fromlist=["x"]); checks = __import__(f"{pkg()}.evaluation.checks", fromlist=["x"])
+    sub_mod, checks = mod("submission"), mod("evaluation.checks")
     r = st.runs[v["run"]]
     while r.get("base"): r = st.runs[r["base"]]           # the configuration the solution was trained with
     cfg = compose(r.get("overrides") or [])
     out = Path(a.file) if a.file else ROOT / "artifacts" / "submissions" / f"{v['id']}_{now():%Y%m%dT%H%M%S}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
+    import pandas as pd
     if not a.file:
         pr = protocol(v["protocol"])
         sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / v["run"] / "preds_test.csv", ROOT / cfg.data.sample_submission,
                                     out, kind=cfg.data.get("submission", "value"), classes=pr.get("classes"),
                                     threshold=pr.get("threshold", 0.5))
     else:
-        import pandas as pd; sub, sample = pd.read_csv(out), pd.read_csv(ROOT / cfg.data.sample_submission)
+        sub, sample = pd.read_csv(out), pd.read_csv(ROOT / cfg.data.sample_submission)
     ok, msg = checks.submission_format(sub, sample)
     if not ok: fail(f"submission format: {msg}")
+    ch = content_hash(sub)
+    dup = next((s for s in st.submissions if s.get("content_hash") == ch and not s.get("withdrawn") and not s.get("failed")), None)
+    if dup and not a.again:
+        fail(f"{out.name} has the same predictions as the submission of {dup['v']} at {dup['t'][:16]}; "
+             "pass --again if a duplicate is intended (e.g. a replicate)")
     if a.check: print(f"OK: {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out} passes all submission checks"); return
-    append("submit", None, v=v["id"], file=str(out.relative_to(ROOT)) if out.is_relative_to(ROOT) else str(out),
-           hash=hash_file(out), recipe=protocol(v["protocol"]).get("submission_recipe"), assignment=asg["id"])
-    print(f"recorded submission of {v['id']}: upload {out.name}, then `score {v['id']} --public <x>`")
+    ev = append("submit", None, v=v["id"], file=str(out.relative_to(ROOT)) if out.is_relative_to(ROOT) else str(out),
+                hash=hash_file(out), content_hash=ch, recipe=protocol(v["protocol"]).get("submission_recipe"),
+                assignment=asg["id"], via=via, **({"not_before": not_before} if not_before else {}))
+    if via == "manual":
+        print(f"recorded submission of {v['id']}: upload {out.name}, then `score {v['id']} --public <x>`"); return
+    name = enqueue(ev, out, not_before)
+    if via == "queue":
+        print(f"queued {name} for the uploader ({'at ' + not_before + ' UTC' if not_before else 'due now'}); "
+              "`collect --wait MIN` records its result"); return
+    run_adapter(name, up); collect_results()
+
+def cmd_collect(a):
+    """Record uploader results; with --wait, first wait (bounded) for one to arrive."""
+    q = queue_dir()
+    if a.wait:
+        deadline = time.time() + 60 * a.wait
+        while not list((q / "results").glob("*.json")) and time.time() < deadline: time.sleep(min(15, max(1, deadline - time.time())))
+    n = collect_results()
+    pend = sorted(f.stem for f in (q / "pending").glob("*.json")); taken = sorted(f.stem for f in (q / "taken").glob("*.json"))
+    print(f"recorded {n} result(s); pending {', '.join(pend) or 'none'}; with the uploader {', '.join(taken) or 'none'}")
+
+def cmd_withdraw(a):
+    """A recorded submission that will not be uploaded: its queued file is removed, unless an uploader has taken it."""
+    st = derive()
+    sub = next((s for s in reversed(st.submissions) if s["v"] == a.solution and s.get("public") is None
+                and not s.get("withdrawn") and not s.get("failed")), None) or fail(f"no open submission of {a.solution} to withdraw")
+    reason = stdin_text(CAP_SHORT, "why it will not be uploaded")
+    if sub.get("via") not in (None, "manual"):
+        q = queue_dir()
+        mine = lambda d: [f for f in (q / d).glob("*.json") if json.loads(f.read_text()).get("submission") == sub["id"]]
+        pending = mine("pending")
+        try:                                   # rename is atomic: either we withdraw the file or the uploader has it
+            for f in pending:
+                f.with_suffix(".csv").rename(q / "done" / f"{f.stem}.withdrawn.csv"); f.rename(q / "done" / f"{f.stem}.withdrawn.json")
+        except FileNotFoundError: pending = []
+        if not pending and mine("taken"):
+            fail(f"{a.solution}'s file is already with the uploader; its result will arrive through `collect`")
+    append("withdraw", None, v=sub["v"], submission=sub["id"], reason=reason)
+    print(f"withdrew the submission of {a.solution} recorded {sub['t'][:16]}")
+
+def cmd_uploader_prompt(a):
+    """A prompt for an agent that uploads from the queue (a browser agent here, or one on another machine)."""
+    c = project().get("contest", {}); up = c.get("upload") or {}; q = queue_dir()
+    quota = f"{c.get('submission_quota')} uploads per {c.get('quota_window_hours', 24)} h" if c.get("submission_quota") else "no stated quota"
+    print(f"""You upload contest submissions from a queue folder and report what the platform says. Upload nothing else.
+
+Queue: {q}  (on host {socket.gethostname()}; reach it over SSH if you run elsewhere)
+Platform submission page: {up.get('url') or '(ask the user)'}
+Quota: {quota}. Never upload a file before its manifest's not_before_utc.
+Protocol: follow {q / 'PROTOCOL.md'} exactly. In short:
+  1. While a file STOP exists in the queue, upload nothing.
+  2. Take files from pending/ in filename order, one at a time; move the .csv and .json to taken/ before uploading.
+  3. Upload the .csv unchanged on the submission page.
+  4. Write results/<name>.json: {{"name": "<name>", "status": "scored|uploaded|failed", "public": <score shown>,
+     "uploaded_at": "<UTC time, ISO 8601 ending in Z>", "message": "<the platform's words if it failed>"}}.
+     If the score appears later, write the file again with status scored.
+Check pending/ every few minutes; the research agent records your results with `research.py collect`.""")
 
 def cmd_score(a):
     st = derive()
-    if not any(s["v"] == a.solution and s.get("public") is None for s in st.submissions):
-        fail(f"no unscored submission of {a.solution}")
+    if not any(s["v"] == a.solution and s.get("public") is None and not s.get("failed") for s in st.submissions):
+        fail(f"no unscored submission of {a.solution} (uploaded a file outside the CLI? record it first: `submit {a.solution} --file PATH`)")
+    late = not any(s["v"] == a.solution and s.get("public") is None and not s.get("withdrawn") and not s.get("failed") for s in st.submissions)
     scale = project().get("contest", {}).get("public_scale", 1)
     append("score", None, v=a.solution, public=a.public, public_norm=a.public / scale)
-    print(f"{a.solution} public {a.public}")
+    print(f"{a.solution} public {a.public}" + ("  (it had been withdrawn, but it was scored: withdrawal cleared)" if late else ""))
 
 def cmd_final(a):
     st = derive()
@@ -556,6 +704,12 @@ def cmd_amend(a):
     bad = set(sets) & (rlog.PROTECTED | {"compare"})
     if bad: fail(f"{sorted(bad)} cannot be amended: invalidate the run and re-run instead")
     if a.retract and target["type"] != "promote": fail("only promotions can be retracted")
+    choices = {("question", "axis"): AXES, ("question", "origin"): ["agent", "user", "review", "protocol-check"],
+               ("verdict", "value"): VERDICTS, ("note", "kind"): ["directive", "environment", "framework_issue"],
+               ("assign", "kind"): ["target", "cap"]}
+    for k, val in sets.items():
+        allowed = choices.get((target["type"], k))
+        if allowed and val not in allowed: fail(f"{target['type']}.{k} must be one of {', '.join(allowed)}, not {val!r}")
     append("amend", None, target=a.event, set=sets, retract=a.retract, reason=stdin_text(CAP_SHORT, "a reason"))
     print(f"amended {a.event}")
 
@@ -806,6 +960,10 @@ def main():
     x.add_argument("--evidence", nargs="*")
     x = sp.add_parser("promote"); x.add_argument("solution")
     x = sp.add_parser("submit"); x.add_argument("solution"); x.add_argument("--file"); x.add_argument("--check", action="store_true")
+    x.add_argument("--again", action="store_true", help="allow predictions identical to an earlier submission")
+    x = sp.add_parser("collect"); x.add_argument("--wait", type=float, metavar="MIN", help="wait up to MIN minutes for a result")
+    x = sp.add_parser("withdraw"); x.add_argument("solution")
+    sp.add_parser("uploader-prompt")
     x = sp.add_parser("score"); x.add_argument("solution"); x.add_argument("--public", type=float, required=True)
     x = sp.add_parser("final"); x.add_argument("solutions", nargs="+")
     x = sp.add_parser("note"); x.add_argument("--kind", required=True, choices=["directive", "environment", "framework_issue"])
@@ -828,7 +986,7 @@ def main():
     if getattr(a, "quiet", False):
         global QUIET; QUIET = True; sys.stdout = open(os.devnull, "w")
     if a.cmd == "new" and a.kind == "E" and not a.question: fail("new E needs a question: new E Q-XXXXXX")
-    globals()[f"cmd_{a.cmd}"](a)
+    globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)
 
 if __name__ == "__main__":
     main()

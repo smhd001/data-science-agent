@@ -64,6 +64,10 @@ When the user gives you a budget or allows submissions, record it at once, with 
 `new A --until +3h --budget target --submissions 2`. Without it, `submit` refuses and no clock is shown.
 A user instruction that changes the current task's time or uploads is a new assignment with their words, not a
 directive; directives are standing instructions that outlive the task.
+`contest.upload.via` in `research/project.md` says how files reach the platform. `manual`: you record, the user
+uploads, then `score`. `command` / `kaggle`: `submit` uploads and records the score itself. `queue`: `submit` queues
+the file (scheduled for the next free slot) for an uploader agent (`uploader-prompt` gives its prompt), and
+`collect --wait MIN` records results. `submit` refuses predictions identical to an earlier submission unless `--again`.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
 next open question — keep going while time remains and the frontier has candidates.
 
@@ -81,5 +85,5 @@ next open question — keep going while time remains and the frontier has candid
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-… --script` | run (stdin script) |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
-| `submit V-… [--check]`, `score V-… --public x`, `final V-…` | contest |
+| `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x`, `final V-…`, `uploader-prompt` | contest |
 | `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |

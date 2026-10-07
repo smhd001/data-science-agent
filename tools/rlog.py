@@ -220,8 +220,22 @@ class State:
 
     # ---------------- contest ----------------
     def quota_used(self, window_h: float, count_failed: bool):
+        """Submissions holding a quota slot in the rolling window, by the platform's upload time when known (else
+        the record time or a scheduled slot, so a queued upload can sit in the future). Withdrawn ones hold none."""
         cut = iso(now() - timedelta(hours=window_h))
-        return [s for s in self.submissions if s["t"] > cut and (count_failed or not s.get("failed"))]
+        return [s for s in self.submissions if upload_t(s) > cut and not s.get("withdrawn") and (count_failed or not s.get("failed"))]
+
+
+def upload_t(s: dict) -> str:
+    return s.get("uploaded_at") or max(s["t"], s.get("not_before") or "")
+
+def _submission_for(subs: list, e: dict):
+    """The submission a score / upload / withdraw event refers to: by its id, else the latest open one of the
+    solution (a score may also land on a withdrawn one: the platform uploaded it anyway)."""
+    if e.get("submission"): return next((s for s in subs if s["id"] == e["submission"]), None)
+    open_ = [s for s in subs if s["v"] == e["v"] and s.get("public") is None]
+    live = [s for s in open_ if not s.get("withdrawn")]
+    return (live or (open_ if e["type"] in ("score", "upload") else []) or [None])[-1]
 
 
 def derive() -> State:
@@ -262,10 +276,16 @@ def derive() -> State:
         elif t == "submit":
             s = {**e}; st.submissions.append(s)
             if e["v"] in st.solutions: st.solutions[e["v"]]["submissions"].append(s)
-        elif t == "score":
-            for s in reversed(st.submissions):
-                if s["v"] == e["v"] and s.get("public") is None:
-                    s["public"], s["public_norm"] = e["public"], e["public_norm"]; break
+        elif t in ("score", "upload", "withdraw"):
+            s = _submission_for(st.submissions, e)
+            if s is None: continue
+            if t == "withdraw": s["withdrawn"] = e["t"]
+            elif t == "upload" and e.get("status") == "failed": s["failed"] = e.get("message") or True
+            elif t == "upload": s["uploaded_at"] = e.get("uploaded_at") or e["t"]
+            else:
+                s["public"], s["public_norm"] = e["public"], e["public_norm"]
+                if e.get("uploaded_at"): s["uploaded_at"] = e["uploaded_at"]
+                s.pop("withdrawn", None)            # the platform scored it: it was uploaded after all
         elif t == "note":
             st.notes.append(e)
         elif t == "validity":

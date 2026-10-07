@@ -9,6 +9,11 @@ contest:
   unselected_default: best_public   # best_public | last | all_count | none
   public_scale: 1           # public score = local metric x scale (100 if the leaderboard shows percent)
   public_noise: null        # public gap between two seeds of one recipe; needed before public scores can decide a promotion
+  upload:                   # how `submit` reaches the platform
+    via: manual             # manual (you upload, then `score`) | command | kaggle | queue (a browser or remote agent)
+    command: null           # command: e.g. "python my_upload.py {file}", printing a result JSON as its last line
+    competition: null       # kaggle: the competition slug (needs the kaggle CLI, authenticated)
+    url: null               # queue: the platform's submission page, for `uploader-prompt`
   external_data_allowed: false
   pretrained_allowed: true
 max_concurrent_runs: 2
