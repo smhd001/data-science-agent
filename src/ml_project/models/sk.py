@@ -8,8 +8,10 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import make_pipeline
 
-def build(kind: str, task: str = "regression", **params):
+def build(kind: str, task: str = "regression", seed: int = 0, **params):
     reg = task == "regression"
+    if kind in ("hgb", "lgbm", "xgb"): params = {"random_state": seed, **params}
+    if kind == "catboost": params = {"random_seed": seed, **params}
     if kind == "constant":
         return DummyRegressor(strategy=params.get("strategy", "median")) if reg else DummyClassifier(strategy="prior")
     if kind == "hgb":

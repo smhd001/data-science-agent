@@ -95,7 +95,7 @@ def main():
     FILES = "files: [train.csv, test.csv, sample_submission.csv, train_cls.csv, test_cls.csv, sample_cls.csv]\nprepare: null\n"
     for rel, text in {
         "config.yaml": "defaults:\n  - data: default\n  - model: constant\n  - features: tabular\n  - _self_\n"
-                       "protocol: proto-001\nexclude: []\n",
+                       "protocol: proto-001\nexclude: []\nseed: 0\n",
         "data/default.yaml": "train: data/raw/train.csv\ntest: data/raw/test.csv\nsample_submission: data/raw/sample_submission.csv\n"
                              "id: id\ntarget: y\n" + FILES,
         "data/cls.yaml": "train: data/raw/train_cls.csv\ntest: data/raw/test_cls.csv\nsample_submission: data/raw/sample_cls.csv\n"
@@ -333,10 +333,49 @@ def main():
     # --- a solution's local score comes from one protocol: the primary one when an experiment ran several
     qm = new_ids(rs("ideas", stdin="model | Boosted trees under two protocols\n")[1])[0]
     em = new_ids(rs("new", "E", qm)[1])[0]
-    rs("run", em, "--", "model=hgb", "protocol=proto-002"); rs("run", em, "--", "model=hgb")
+    r002 = (ids(rs("run", em, "--", "model=hgb", "protocol=proto-002")[1], "R") or ["R-NONEXX"])[0]; rs("run", em, "--", "model=hgb")
     vm = ids(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1], "V")[0]
     out = rs("show", vm)[1]
     check("close mints from the primary protocol's run, not the lowest score across protocols", "protocol=proto-001" in out, out)
+
+    # --- the recipe: how the best is built and what each accepted change added, derived from the log
+    rc, out = rs("recipe")
+    check("recipe shows how the best is built: its post-process script over the base run, with the base's settings",
+          rc == 0 and out.startswith(vp) and base_run in out and "script (" in out and "model (sk.build): kind=hgb" in out, out)
+    chg = out.split("changes, each against the one above")[-1].strip().splitlines()
+    check("recipe lists the accepted changes from the baseline, with local and public differences",
+          [l.split()[0] for l in chg] == [v0, vh, vt, vp] and "public 61.0 (-1.5)" in chg[-1], out)
+    hrun = re.search(r"run=(R-[2-9A-Z]{6})", rs("show", vh)[1]).group(1)
+    qv, qb = new_ids(rs("ideas", stdin="model | Seed noise of the boosted trees\nensemble | Average the boosted trees and the best\n")[1])
+    ev = new_ids(rs("new", "E", qv)[1])[0]
+    rc, out = rs("run", ev, "--like", hrun, "--", "seed=1"); rv = (ids(out, "R") or ["R-NONEXX"])[0]
+    sv = rs("show", rv)[1]
+    check("run --like repeats a run's overrides with yours on top and records the variant",
+          rc == 0 and "'model=hgb'" in sv and "'seed=1'" in sv and f"like={hrun}" in sv, out + sv)
+    rc, out = rs("run", ev, "--like", hrun, "--", "model=knn"); sk = rs("show", (ids(out, "R") or ["R-NONEXX"])[0])[1]
+    check("an override in --like replaces the original's value for the same key", "'model=knn'" in sk and "'model=hgb'" not in sk, sk)
+    rc, out = rs("recipe", hrun)
+    check("recipe of a run lists its variants with their scores", f"variants of {hrun}" in out and re.search(rf"{rv}  seed=1 +score", out) is not None, out)
+    eb = new_ids(rs("new", "E", qb)[1])[0]
+    blend = textwrap.dedent("""\
+        # average the input runs' predictions
+        import os, pandas as pd
+        ds, o = os.environ["RESEARCH_BASE_DIRS"].split(os.pathsep), os.environ["RESEARCH_RUN_DIR"]
+        for f in ("oof.csv", "preds_test.csv"):
+            fs = [pd.read_csv(f"{d}/{f}") for d in ds]; avg = fs[0].copy(); avg["pred"] = sum(x["pred"] for x in fs) / len(fs)
+            avg.to_csv(f"{o}/{f}", index=False)
+        """)
+    rc, out = rs("run", eb, "--base", f"{hrun},{base_run}", "--script", stdin=blend); rb = (ids(out, "R") or ["R-NONEXX"])[0]
+    rcp = rs("recipe", rb)[1]
+    check("a post-process run can take several inputs; the lineage records them all", rc == 0 and score_in(out) is not None
+          and f"bases=['{hrun}', '{base_run}']" in rs("show", rb)[1] and hrun in rcp and base_run in rcp
+          and "average the input runs' predictions" in rcp, out + rcp)
+    rc, out = rs("run", eb, "--base", f"{hrun},{r002}", "--script", stdin=blend)
+    check("inputs from different protocols (different folds) are refused", rc != 0 and "different protocols" in out, out)
+    rc, out = rs("handoff")
+    check("handoff gives a new agent the best recipe, the assignments and the work in flight",
+          rc == 0 and "## Assignments" in out and f"open {ev}" in out and "built by" in out and "## Directives" in out, out)
+    check("report includes the best recipe", "## Best recipe" in rs("report")[1])
 
     # --- the run contract: any run writes oof.csv and preds_test.csv; the CLI scores them with the protocol's metric
     qsc, qcl, qfn, qro, qgb = new_ids(rs("ideas", stdin="model | A scripted model under the run contract\n"

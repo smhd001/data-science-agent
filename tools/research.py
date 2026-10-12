@@ -365,18 +365,32 @@ def cmd_run(a):
         fail("uncommitted changes in src/, configs/ or tests/. Commit them so the run has a code identity")
     gpu_guard_available()
     overrides = [x for x in a.rest if x != "--"]
+    script = stdin_text(what="the script") if a.script else None
+    like = None
+    if a.like:                        # a variant: R's command, script and inputs, with these overrides on top
+        like = st.runs.get(a.like) or fail(f"unknown run {a.like}")
+        if script is None and like["command"].startswith("python script.py"):
+            f = RUNS / like["id"] / "script.py"
+            script = f.read_text() if f.exists() else fail(f"{a.like}'s script.py isn't on this machine")
+        if not a.base and like.get("base"): a.base = ",".join(like.get("bases") or [like["base"]])
+        keys = {override_key(o) for o in overrides}
+        overrides = [o for o in like.get("overrides") or [] if override_key(o) not in keys] + overrides
     sys.path.insert(0, str(ROOT / "src"))
-    base = bdir = None
-    if a.base:                        # post-processing: transform an earlier run's predictions
-        base = st.runs.get(a.base) or fail(f"unknown run {a.base}")
-        if base["status"] != "succeeded": fail(f"{a.base} did not succeed")
-        if not a.script: fail("--base needs --script: the script transforms the base run's predictions")
-        if overrides: fail("--base runs take no overrides: they inherit the base run's protocol and data")
-        bdir = RUNS / base["id"]
-        if not (bdir / "oof.csv").exists() or not (bdir / "preds_test.csv").exists():
-            fail(f"{a.base} has no oof.csv / preds_test.csv on this machine")
+    bases, base, bdir = [], None, None
+    if a.base:                        # post-processing: transform (or combine) earlier runs' predictions
+        for bid in [x for x in re.split(r"[,\s]+", a.base) if x]:
+            b = st.runs.get(bid) or fail(f"unknown run {bid}")
+            if b["status"] != "succeeded": fail(f"{bid} did not succeed")
+            if not (RUNS / bid / "oof.csv").exists() or not (RUNS / bid / "preds_test.csv").exists():
+                fail(f"{bid} has no oof.csv / preds_test.csv on this machine")
+            bases.append(b)
+        if script is None: fail("--base needs --script: the script transforms the input runs' predictions")
+        if overrides: fail("--base runs take no overrides: they inherit their inputs' protocol and data")
+        if len({b["protocol_hash"] for b in bases}) > 1:
+            fail("the input runs used different protocols (different folds): give inputs from one protocol")
+        base = bases[0]; bdir = RUNS / base["id"]
         proto = protocol(base["protocol"])
-        if proto["hash"] != base["protocol_hash"]: fail(f"{base['protocol']} changed since {a.base} ran; re-run the base")
+        if proto["hash"] != base["protocol_hash"]: fail(f"{base['protocol']} changed since {base['id']} ran; re-run it")
         data_hash = base["data_hash"]
     else:
         cfg = compose(overrides)
@@ -393,22 +407,29 @@ def cmd_run(a):
     rid = new_id("R"); rdir = RUNS / rid; snap = rdir / "snapshot"
     shutil.copytree(ROOT / "src", snap / "src", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(ROOT / "configs", snap / "configs")
-    if a.script:
-        (rdir / "script.py").write_text(stdin_text(what="the script"))
+    if script is not None:
+        (rdir / "script.py").write_text(script)
         cmd = [sys.executable, str(rdir / "script.py")]; shown = f"python script.py  (saved in {rid})"
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
-    model = None if a.script else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
+    model = None if script is not None else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
     launch = {"cmd": cmd, "protocol": proto, "ref_ids": str(ref) if ref else None, "base_dir": str(bdir) if bdir else None,
               "data_files": None if base else list(cfg.data.get("files", [])),
               "env": {"RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
-                      **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir)} if base else {})}}
+                      **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir),
+                          "RESEARCH_BASE_RUNS": ",".join(b["id"] for b in bases),
+                          "RESEARCH_BASE_DIRS": os.pathsep.join(str(RUNS / b["id"]) for b in bases)} if base else {})}}
     (rdir / "launch.json").write_text(json.dumps(launch, indent=1, default=str))
     append("run_queued", rid, e=e["id"], command=shown, overrides=overrides,
            code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
            protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, host=socket.gethostname(),
-           model=model, timeout_min=a.timeout, **({"base": base["id"]} if base else {}))
+           model=model, timeout_min=a.timeout, **({"base": base["id"], "bases": [b["id"] for b in bases]} if base else {}),
+           **({"like": like["id"]} if like else {}))
     launched(rid, a)
+
+def override_key(o: str) -> str:
+    """The config key an override sets: `+model.alpha=10` -> `model.alpha`."""
+    return o.split("=", 1)[0].lstrip("+~")
 
 def resume(a, st):
     """Start a failed, stopped or timed-out run again in its own folder, with the code snapshot and command it was
@@ -417,7 +438,7 @@ def resume(a, st):
     if a.experiment not in (None, r["e"]): fail(f"{rid} belongs to {r['e']}")
     if r["status"] not in ("failed", "stopped", "timed_out"):
         fail(f"{rid} is {r['status']}: only a failed, stopped or timed-out run resumes")
-    if a.script or a.base or a.rest: fail("--resume starts the run again as it was: no overrides, --script or --base")
+    if a.script or a.base or a.like or a.rest: fail("--resume starts the run again as it was: no overrides, --script, --base or --like")
     if st.experiments[r["e"]]["closed"]: fail(f"{r['e']} is closed")
     if r.get("host") != socket.gethostname(): fail(f"{rid} ran on {r.get('host')}: resume it there")
     if not (rdir / "launch.json").exists(): fail(f"{rid} predates resumable runs (it has no launch.json): start a new run")
@@ -1137,52 +1158,201 @@ def cmd_search(a):
     for q in related(st, " ".join(a.terms), n=10):
         if not a.axis or q["axis"] == a.axis: print(fmt_q(st, q))
 
+# --------------------------------------------------------------------- recipes, briefs and handoffs
+def flat(d, pre=""):
+    out = {}
+    for k, v in (d or {}).items():
+        if isinstance(v, dict): out.update(flat(v, f"{pre}{k}."))
+        else: out[f"{pre}{k}"] = v
+    return out
+
+def settings_lines(rdir: Path) -> list[str]:
+    """The resolved settings of the config groups a run chose, from the config.yaml it wrote."""
+    import textwrap, yaml
+    try: cfg = yaml.safe_load((rdir / "config.yaml").read_text()) or {}
+    except (OSError, yaml.YAMLError): return []
+    out = []
+    for group in ("model", "features", "data"):
+        if not isinstance(cfg.get(group), dict): continue
+        keys = flat(cfg[group]); t = keys.pop("_target_", None); keys.pop("_partial_", None)
+        if group == "data": keys = {k: v for k, v in keys.items() if k in ("train", "target", "prepare", "submission")}
+        label = f"{group} ({'.'.join(str(t).split('.')[-2:])})" if t else group
+        text = ", ".join(f"{k}={v}" for k, v in keys.items() if v not in (None, "", [], {}))
+        out += textwrap.wrap(f"{label}: {text}" if text else label, 112, subsequent_indent="    ")
+    top = {k: cfg[k] for k in ("seed", "exclude") if cfg.get(k) not in (None, 0, [])}
+    if top: out.append(", ".join(f"{k}={v}" for k, v in top.items()))
+    return out
+
+def script_line(rdir: Path) -> str:
+    """What a run's script says it does: its first comment or docstring line."""
+    try: lines = (rdir / "script.py").read_text().splitlines()
+    except OSError: return "script: not on this machine"
+    first = next((l.strip() for l in lines if l.strip()), "")
+    desc = first.lstrip("#").strip() if first.startswith("#") else first.strip("\"' ") if first.startswith(('"""', "'''")) else ""
+    return f"script ({len(lines)} lines): " + (desc or "no description (start a script with a # line saying what it does)")
+
+def build_lines(st, rid, depth=1, seen=None) -> list[str]:
+    """How a run was built: its command, settings or script, code commit; then its input runs, the same way."""
+    seen = set() if seen is None else seen; pad = "  " * depth; r = st.runs.get(rid)
+    if not r: return [f"{pad}{rid}: not in the log"]
+    if rid in seen: return [f"{pad}{rid} (above)"]
+    seen.add(rid); rdir = RUNS / rid
+    out = [f"{pad}{rid}  {r['command']}" + (f"   score {r['score']:.5f}" if r.get("score") is not None else f"   {r['status']}")
+           + f"   commit {(r.get('code') or {}).get('commit', '?')}" + (f"   variant of {r['like']}" if r.get("like") else "")]
+    if r["command"].startswith("python script.py"):
+        out.append(f"{pad}    {script_line(rdir)}")
+        if r.get("overrides"): out.append(f"{pad}    overrides: {' '.join(r['overrides'])}")
+    out += [f"{pad}    {l}" for l in settings_lines(rdir)]
+    for b in r.get("bases") or ([r["base"]] if r.get("base") else []):
+        out += build_lines(st, b, depth + 1, seen)
+    return out
+
+def variant_lines(st, rid) -> list[str]:
+    r0 = st.runs[rid]; mine = set(r0.get("overrides") or []); out = []
+    for r in (r for r in st.runs.values() if r.get("like") == rid):
+        diff = " ".join(o for o in r.get("overrides") or [] if o not in mine) or "(same overrides)"
+        sc = (f"score {r['score']:.5f}" + (f" ({r['score'] - r0['score']:+.5f})" if r0.get("score") is not None else "")
+              if r.get("score") is not None else r["status"])
+        out.append(f"  {r['id']}  {diff}   {sc}")
+    return out
+
+def change_lines(st, vid) -> list[str]:
+    """The accepted solutions from the baseline to vid, each with its change against its parent."""
+    chain, v = [], st.solutions.get(vid)
+    while v and v not in chain: chain.append(v); v = st.solutions.get((v.get("parents") or [None])[0])
+    out, prev = [], None
+    for v in reversed(chain):
+        q = st.questions.get((st.experiments.get(v["e"]) or {}).get("q")) or {}
+        loc, pub = v.get("score"), public_of(st, v["id"]); ppub = public_of(st, prev["id"]) if prev else None
+        dl = ("" if not prev else " (other protocol)" if v.get("protocol_hash") != prev.get("protocol_hash")
+              else f" ({loc - prev['score']:+.5f})" if loc is not None and prev.get("score") is not None else "")
+        dp = f" ({pub - ppub:+.4g})" if pub is not None and ppub is not None else ""
+        out.append(f"  {v['id']}  " + f"local {'-' if loc is None else f'{loc:.5f}'}{dl}".ljust(34)
+                   + f"public {'-' if pub is None else pub}{dp}".ljust(24) + f"[{q.get('axis', '?')}] {q.get('text', '')[:80]}")
+        prev = v
+    return out
+
+def recipe_lines(st, ref) -> list[str]:
+    """A solution (or run): how it is built, its variants, and what each accepted change added."""
+    if ref in st.runs:
+        var = variant_lines(st, ref)
+        return ["built by"] + build_lines(st, ref) + ([f"variants of {ref} (run --like)"] + var if var else [])
+    v = st.solutions[ref]; pub = public_of(st, ref)
+    try: way = {"minimize": ", lower is better", "maximize": ", higher is better"}.get(protocol(v["protocol"]).get("direction"), "")
+    except OSError: way = ""
+    out = [f"{ref}  local {'-' if v.get('score') is None else format(v['score'], '.5f')}" + (f"  public {pub}" if pub is not None else "")
+           + f"  ({v['protocol']}{way})" + ("  best" if ref == st.best() else "") + ("  SUSPECT" if st.suspect(ref) else ""),
+           "built by"] + build_lines(st, v["run"])
+    var = variant_lines(st, v["run"])
+    if var: out += [f"variants of {v['run']} (run --like)"] + var
+    return out + ["changes, each against the one above"] + change_lines(st, ref)
+
+def cmd_recipe(a):
+    st = derive(); ref = a.id or st.best() or fail("no best solution yet: name one, recipe V-... (or a run, R-...)")
+    if ref not in st.solutions and ref not in st.runs: fail(f"unknown solution or run {ref}")
+    print("\n".join(recipe_lines(st, ref)))
+
+def sec_task():
+    pm = ROOT / "research" / "project.md"; text = pm.read_text() if pm.exists() else ""
+    return ["## Task", (text.split("---", 2)[2] if text.count("---") >= 2 else text).strip()[:1500] or "(no brief in research/project.md)", ""]
+
+def sec_best(st):
+    b = st.best(); return ["## Best"] + (recipe_lines(st, b) if b else ["none yet"]) + [""]
+
+def sec_judge(p):
+    return ["## Judge", f"promotion_judge {p.get('promotion_judge')}, primary protocol {p.get('primary_protocol')}, "
+            f"noise local {p.get('local_noise') or 0} / public {p.get('contest', {}).get('public_noise')}", ""]
+
+def sec_search(st, p):
+    import collections
+    streak, began = st.stall(p.get("stagnation_k", 6))
+    out = ["## Search so far", "  ".join(f"{ax} {len(f['open'])} open / {f['tested']} tested" for ax, f in st.frontier().items())]
+    if began:
+        axes = collections.Counter(st.questions[e["q"]]["axis"] for e in streak)
+        out.append(f"stalled since {began[5:16]}: {len(streak)} comparisons without a promotion, on "
+                   + ", ".join(f"{ax} {n}" for ax, n in axes.most_common()))
+    return out + [""]
+
+def sec_verdicts(st, n=15):
+    out = ["## Recent verdicts (newest last)"]
+    for v in [e for e in st.events if e["type"] == "verdict" and e["q"] in st.questions][-n:]:
+        q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}")
+    return out + [""]
+
+def sec_findings(st):
+    vf = [q for q in st.questions.values() if q.get("origin") == "protocol-check" and not q["verdicts"]]
+    return (["## Open validity findings"] + ([f"- {q['id']} [{q.get('severity', '?')}] {q['text'][:150]}"
+            for q in sorted(vf, key=lambda q: q.get("severity") != "high")] or ["none"]) + [""])
+
+def sec_open(st):
+    qs = [q for q in st.questions.values() if not q["verdicts"]][-10:][::-1]
+    return ["## Open questions (newest first)"] + ([f"- {q['id']} [{q['axis']}] {q['text'][:110]}" for q in qs] or ["none"]) + [""]
+
 def cmd_brief(a):
     """Material for an outside review of the search; hand it to the investigate subagent."""
-    import collections
-    st = derive(); p = project(); b = st.best(); streak, began = st.stall(p.get("stagnation_k", 6))
+    st = derive(); p = project()
     out = ["# Review brief", "",
            "You are reviewing a machine-learning contest search with fresh eyes. Critique the current approach: what does "
            "it assume, what has not been tried, which rejected ideas deserve another look. Then search how others solved "
            "similar problems. Return new ideas, one per line, as `axis | question | source` (axis one of "
            + ", ".join(AXES) + "); give a URL, arXiv id or DOI as the source of any idea from outside.", ""]
-    pm = ROOT / "research" / "project.md"; text = pm.read_text() if pm.exists() else ""
-    out += ["## Task", (text.split("---", 2)[2] if text.count("---") >= 2 else text).strip()[:1500], "", "## Best"]
-    if b:
-        v = st.solutions[b]; q = st.questions[st.experiments[v["e"]]["q"]]; pub = public_of(st, b)
-        out.append(f"{b}: local {v['score']:.5f} under {v['protocol']}" + (f", public {pub}" if pub is not None else "")
-                   + f"; from {q['id']} [{q['axis']}] {q['text']}")
-        chain, r = [], st.runs.get(v["run"])
-        while r: chain.append(f"{r['id']}: {r['command']}"); r = st.runs.get(r.get("base"))
-        out.append("recipe: " + "  <-  ".join(chain))
-    else:
-        out.append("none yet")
-    out += ["", "## Judge", f"promotion_judge {p.get('promotion_judge')}, primary protocol {p.get('primary_protocol')}, "
-            f"noise local {p.get('local_noise') or 0} / public {p.get('contest', {}).get('public_noise')}", "", "## Search so far"]
-    out.append("  ".join(f"{ax} {len(f['open'])} open / {f['tested']} tested" for ax, f in st.frontier().items()))
-    if began:
-        axes = collections.Counter(st.questions[e["q"]]["axis"] for e in streak)
-        out.append(f"stalled since {began[5:16]}: {len(streak)} comparisons without a promotion, on "
-                   + ", ".join(f"{ax} {n}" for ax, n in axes.most_common()))
-    out += ["", "## Recent verdicts (newest last)"]
-    for v in [e for e in st.events if e["type"] == "verdict" and e["q"] in st.questions][-15:]:
-        q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}")
-    out += ["", "## Rejected ideas whose conditions changed since"]
+    out += sec_task() + sec_best(st) + sec_judge(p) + sec_search(st, p) + sec_verdicts(st)
+    out += ["## Rejected ideas whose conditions changed since"]
     for qid in st.retest_candidates() or []:
         q = st.questions[qid]; v = q["verdicts"][-1]
         out.append(f"- {qid} [{q['axis']}] {q['text'][:110]} (rejected {v['t'][:10]}: {v.get('reason', '')[:120]})")
     if not st.retest_candidates(): out.append("none")
-    out += ["", "## Open validity findings"]
-    vf = [q for q in st.questions.values() if q.get("origin") == "protocol-check" and not q["verdicts"]]
-    out += [f"- {q['id']} [{q.get('severity', '?')}] {q['text'][:150]}" for q in sorted(vf, key=lambda q: q.get("severity") != "high")] or ["none"]
-    out += ["", "## Open questions (newest first)"]
-    out += [f"- {q['id']} [{q['axis']}] {q['text'][:110]}" for q in [q for q in st.questions.values() if not q["verdicts"]][-10:][::-1]] or ["none"]
-    print("\n".join(out))
+    print("\n".join(out + [""] + sec_findings(st) + sec_open(st)).rstrip())
+
+def cmd_handoff(a):
+    """Everything a new session or another agent needs to take over, derived from the log."""
+    st = derive(); p = project(); c = p.get("contest", {})
+    out = ["# Handoff", "",
+           "You are taking over work on this machine-learning contest. Everything below is derived from the log "
+           "(research/log.jsonl, written only by research.py); `show ID` gives detail and `status` the short view. "
+           "The assignments say what each agent was asked to do; the work in flight is still running or open.", ""]
+    out += sec_task() + sec_best(st) + sec_judge(p)
+    latest = {}
+    for x in st.assignments.values(): latest[x.get("by")] = x
+    out.append("## Assignments (each agent's latest)")
+    for by, x in latest.items():
+        left = (parse_t(x["until"]) - now()).total_seconds() / 60 if x.get("until") else None
+        out.append(f"- {x['id']} {by or '?'}: " + ("no time limit" if left is None else f"{left:.0f} min left" if left > 0 else "time is up")
+                   + f", {x.get('kind')}, {x.get('submissions', 0)} submission(s): {x.get('instruction', '')[:300]}")
+    out += ["none"] if not latest else []
+    out += ["", "## In flight"]
+    live = sorted((r for r in st.runs.values() if r["status"] in LIVE), key=lambda r: (r["status"] != "running", r.get("_qi", 0)))
+    out += [f"- {r['status']} {live_line(r)}" for r in live]
+    for e in [e for e in st.experiments.values() if not e["closed"]][-15:]:
+        q = st.questions.get(e["q"]) or {}
+        runs = ", ".join(f"{rid} {st.runs[rid]['score']:.5f}" if st.runs[rid].get("score") is not None else f"{rid} {st.runs[rid]['status']}"
+                         for rid in e["runs"]) or "no runs yet"
+        out.append(f"- open {e['id']} [{q.get('axis', '?')}] {q.get('text', '')[:90]}"
+                   + (f" vs {e['compare']}" if e.get("compare") else " (exploratory)") + f"; {runs}" + (f" ({e['by']})" if e.get("by") else ""))
+    out += ["nothing running or open"] if len(out) and out[-1] == "## In flight" else []
+    out += ["", "## Contest"]
+    if c.get("submission_quota"):
+        used = len(st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False)))
+        out.append(f"quota {c['submission_quota'] - used}/{c['submission_quota']} left in the {c.get('quota_window_hours', 24)}h window; "
+                   f"uploads via {(c.get('upload') or {}).get('via', 'manual')}")
+    if c.get("deadline"): out.append(f"deadline {c['deadline']}")
+    if st.submissions: out.append(f"agreement: {agreement_line(st)}")
+    for s in st.submissions[-6:]:
+        out.append(f"- {s['t'][:16]} {s['v']} " + (f"public {s['public']}" if s.get("public") is not None
+                                                  else "withdrawn" if s.get("withdrawn") else "failed" if s.get("failed") else "no score yet"))
+    ds = [n for n in st.notes if n["kind"] == "directive"]
+    out += ["", "## Directives (standing instructions)"] + ([("- " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:300]) for n in ds] or ["none"])
+    env = rlog.env_stamp(); en = [n for n in st.notes if n["kind"] == "environment"][-6:]
+    out += ["", "## Environment"] + ([f"- {'' if n['env'] == env else '[recheck] '}{n['text'][:200]}" for n in en] or ["none"]) + [""]
+    out += sec_search(st, p) + sec_verdicts(st) + sec_findings(st) + sec_open(st)
+    nxt = next_candidate(st)
+    print("\n".join(out + ["## Next", f"next open: {nxt}" if nxt else "no open question: log ideas"]))
 
 def cmd_report(a):
     st = derive(); b = st.best()
     print("# Report\n")
     print(f"**Best:** {b} (local {st.solutions[b]['score']:.5f})\n" if b else "**Best:** none\n")
+    if b: print("## Best recipe\n\n```\n" + "\n".join(recipe_lines(st, b)) + "\n```\n")
     subs = [s for s in st.submissions if s.get("public") is not None]
     if subs:
         print("| submitted | local | public |\n| --- | --- | --- |")
@@ -1275,7 +1445,8 @@ def main():
     x.add_argument("--compare"); x.add_argument("--until"); x.add_argument("--budget", default="target", choices=["target", "cap"])
     x.add_argument("--submissions", type=int, default=0)
     x = sp.add_parser("run"); x.add_argument("experiment", nargs="?"); x.add_argument("--script", action="store_true")
-    x.add_argument("--base", metavar="R-ID", help="post-process this run's predictions (with --script; the CLI scores the result)")
+    x.add_argument("--base", metavar="R-ID[,R-ID...]", help="post-process (or combine) these runs' predictions (with --script; the CLI scores the result)")
+    x.add_argument("--like", metavar="R-ID", help="a variant of this run: its command, script and inputs, with your overrides on top")
     x.add_argument("--resume", metavar="R-ID", help="start a failed, stopped or timed-out run again in its folder (RESEARCH_RESUME=1)")
     x.add_argument("--timeout", type=float, metavar="MIN", help="stop the run if it runs longer than MIN minutes")
     x.add_argument("--wait", action="store_true", help=f"then wait for it, as `wait` does (up to {WAIT_MIN} min)")
@@ -1306,6 +1477,9 @@ def main():
     x = sp.add_parser("show"); x.add_argument("id")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
     sp.add_parser("report"); sp.add_parser("brief"); sp.add_parser("reconcile"); sp.add_parser("selftest")
+    x = sp.add_parser("recipe", help="how a solution (default: the best) or run is built, and what each change added")
+    x.add_argument("id", nargs="?")
+    sp.add_parser("handoff", help="everything a new session or another agent needs to take over")
     x = sp.add_parser("validity", help="run or compare the validity check per protocol")
     x.add_argument("protocols", nargs="*"); x.set_defaults(rest=[])
     x = sp.add_parser("worktree", help="a checkout for a parallel agent"); x.add_argument("name")

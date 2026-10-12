@@ -1,7 +1,8 @@
 # Working in this repository
 
 The log is the record and `status` is the present. Start every session — and every time after the
-conversation is compacted — with `python tools/research.py status`. Never write `research/log.jsonl`
+conversation is compacted — with `python tools/research.py status`; a new session or an agent taking over starts with
+`handoff`. Never write `research/log.jsonl`
 yourself. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take only IDs, numbers
 and choices.
 
@@ -28,7 +29,7 @@ and choices.
 - `promotion_judge` in `research/project.md` says which evidence promotes: `local` (the primary protocol's score),
   `public_when_scored` (public decides once both have public scores) or `both` (win on one, lose on neither).
   A gain must exceed that judge's noise: `local_noise`, `contest.public_noise`. Measure them, don't guess: the
-  score gap between two seeds of one recipe.
+  score gap between two seeds of one recipe (`run E-… --like R-… -- seed=1`).
 - `status` shows, for solutions and their declared comparisons, how often public agreed when local said better or
   worse. If local's improvements rarely hold, revisit the primary protocol or `promotion_judge`.
 - A run that fails to execute is not evidence against the idea.
@@ -48,6 +49,11 @@ anything, in any way, and is judged like every other run. Draft models: constant
 Post-process an earlier run's predictions with `run E-… --base R-… --script`: the script reads
 `$RESEARCH_BASE_DIR/{oof,preds_test}.csv` and writes `preds_test.csv` (and `oof.csv` if the transform applies to
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
+To combine several runs (a blend, a correction from another model's output), give them all: `--base R-a,R-b`; their
+folders are in `$RESEARCH_BASE_DIRS`, separated by `os.pathsep`, the first being `$RESEARCH_BASE_DIR`.
+Start every script with a `#` line saying what it does: `recipe` shows it.
+`run E-… --like R-… -- key=value` repeats run R (its overrides, script and inputs, on the current code) with your
+overrides on top, and records it as a variant of R.
 
 ## Runs
 `run` checks and records a run, queues it and returns its ID; the run goes on in the background and outlives the
@@ -86,6 +92,9 @@ next open question — keep going while time remains and the frontier has candid
 
 ## Writing
 - Write for a reader who already has the log. Never restate what `status` shows.
+- `recipe [V-…]` derives how a solution is built (runs, settings, scripts, inputs) and what each accepted change added;
+  `handoff` derives what a successor needs. Don't keep copies in prose: they go stale. `research/project.md` holds
+  the task brief, data notes and settings, not results, recipes or a diary of the work.
 - Project facts belong in the log or `research/project.md`, never in your own memory.
 - Record a lasting environment fact (a library that crashes, a runtime limit) with `note --kind environment`.
 - If you change framework code (`tools/`), record why with `note --kind framework_issue` and run `selftest`;
@@ -94,9 +103,9 @@ next open question — keep going while time remains and the frontier has candid
 ## Commands
 | | |
 | --- | --- |
-| `status [--full]`, `show ID`, `search terms`, `report`, `brief` | read |
+| `status [--full]`, `show ID`, `recipe [V-…\|R-…]`, `handoff`, `search terms`, `report`, `brief` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
-| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-… --script` | run (stdin script) |
+| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-…` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x`, `final V-…`, `uploader-prompt` | contest |

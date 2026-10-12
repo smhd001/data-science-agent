@@ -6,7 +6,7 @@ binary (P of the protocol's second class), and `pred_<class>` per class for mult
 Each finished fold is checkpointed: after `research.py run --resume R-...` the run skips the folds it already has.
 Config is composed with Hydra's compose API (never @hydra.main, which crashes on Python 3.14).
 """
-import os, sys, time
+import inspect, os, random, sys, time
 from pathlib import Path
 import numpy as np, pandas as pd
 
@@ -15,7 +15,7 @@ def main(argv):
         sys.exit("refusing to start: launch through `python tools/research.py run <E-ID> -- <overrides>`")
     out = Path(os.environ["RESEARCH_RUN_DIR"])
     from hydra import initialize, compose
-    from hydra.utils import instantiate
+    from hydra.utils import get_method, instantiate
     from omegaconf import OmegaConf
     from .data import loading
     from . import checkpoint
@@ -42,9 +42,12 @@ def main(argv):
     t0, width = time.time(), (len(classes) if task == "multiclass" else 1)
     oof = np.full((len(train), width), np.nan)
     drop = [d.id, d.target] + list(cfg.get("exclude", []))
+    seed = int(cfg.get("seed", 0)); random.seed(seed); np.random.seed(seed)
+    takes_seed = "seed" in inspect.signature(get_method(cfg.model._target_)).parameters   # a builder that names `seed` gets it
     def fit(rows):
         feats = instantiate(cfg.features)(drop).fit(train[rows])
-        return feats, instantiate(cfg.model, task=task).fit(feats.transform(train[rows]), y[rows])
+        model = instantiate(cfg.model, task=task, **({"seed": seed} if takes_seed else {}))
+        return feats, model.fit(feats.transform(train[rows]), y[rows])
     def guess(feats, model, frame):
         return predict(model, feats.transform(frame), task, len(classes or [])).reshape(len(frame), width)
     steps = len(pairs) + 1                                 # fits: one per fold, then the refit

@@ -5,3 +5,4 @@ defaults:
   - _self_
 protocol: proto-001
 exclude: []        # feature columns to drop, e.g. exclude=[Severity]
+seed: 0            # the model's random seed; two seeds of one recipe measure its noise (run --like R -- seed=1)
