@@ -148,6 +148,25 @@ def main():
     check("status shows your own assignment, not the latest anyone created", f"assignment  {a1}" in st, st)
     check("status shows other agents in one line", re.search(r"others +other: A-", st) is not None, st)
     check("directives show their author", "[other] A standing note" in st, st)
+
+    # --- Claude Code's hooks run the CLI: status after a compaction; the Stop hook only warns about time left
+    cfg = json.loads((repo / ".claude" / "settings.json").read_text())
+    def hook(cmd, agent=None):               # exactly as Claude Code runs a hook command
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(repo), "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
+               **({"RESEARCH_AGENT": agent} if agent else {})}
+        p = subprocess.run(["sh", "-c", cmd], input="{}", capture_output=True, text=True, env=env, cwd=tmp)
+        return p.returncode, p.stdout
+    starts = {m["matcher"]: m["hooks"][0]["command"] for m in cfg["hooks"]["SessionStart"]}
+    rc, out = hook(starts.get("compact", "false"))
+    check("a SessionStart hook puts status in the agent's context after a compaction, start and resume",
+          rc == 0 and f"assignment  {a1}" in out and {"startup", "resume", "compact"} <= set(starts), out)
+    stop = cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
+    rc, out = hook(stop)
+    msg = json.loads(out).get("systemMessage", "") if out.strip().startswith("{") else ""
+    check("the Stop hook warns when stopping with time left on a target budget, and never blocks",
+          rc == 0 and f"left on {a1} (target budget)" in msg and "decision" not in out, out)
+    rc, out = hook(stop, agent="nobody")
+    check("the Stop hook stays silent without such an assignment", rc == 0 and out.strip() == "", out)
     rc, out = rs("ideas", stdin=textwrap.dedent("""\
         model | Constant median baseline
         model | Linear model draft

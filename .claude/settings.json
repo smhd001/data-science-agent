@@ -1,18 +1,93 @@
 {
   "autoMemoryEnabled": false,
-  "env": {"BASH_DEFAULT_TIMEOUT_MS": "600000"},
+  "autoCompactWindow": 300000,
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "600000",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"
+  },
   "permissions": {
     "allow": [
       "Bash(python tools/research.py *)",
       "Bash(.venv/bin/python *)",
       "Bash(python -c *)",
       "Bash(python - *)",
-      "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)",
-      "Bash(git add *)", "Bash(git commit *)",
-      "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
-      "Bash(grep *)", "Bash(rg *)", "Bash(find *)",
-      "WebSearch", "WebFetch"
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(head *)",
+      "Bash(tail *)",
+      "Bash(wc *)",
+      "Bash(grep *)",
+      "Bash(rg *)",
+      "Bash(find *)",
+      "Edit",
+      "Write",
+      "WebSearch",
+      "WebFetch"
     ],
-    "deny": ["Bash(git push --force *)", "Bash(rm -rf /*)"]
+    "deny": [
+      "Bash(git push --force *)",
+      "Bash(rm -rf /*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { [ -x .venv/bin/python ] && P=.venv/bin/python || P=python3; $P tools/research.py status; }",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { [ -x .venv/bin/python ] && P=.venv/bin/python || P=python3; $P tools/research.py status; }",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { [ -x .venv/bin/python ] && P=.venv/bin/python || P=python3; $P tools/research.py status; }",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { [ -x .venv/bin/python ] && P=.venv/bin/python || P=python3; $P tools/research.py status; }",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { [ -x .venv/bin/python ] && P=.venv/bin/python || P=python3; $P tools/research.py _stop_hook; }",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
   }
 }

@@ -1641,6 +1641,22 @@ def cmd_reconcile(a):
             print(f"{rid} was not running: marked failed" + (f"; `run --resume {rid}` continues it" if launch else ""))
     print(f"reconciled {n} run(s)")
 
+def cmd__stop_hook(a):
+    """Claude Code's Stop hook (.claude/settings.json): when the agent stops with more than 10 minutes left on a
+    `target` assignment, tell the user (a systemMessage). It never blocks the stop and never fails loudly."""
+    try:
+        st = derive(); me = agent(); asg = st.active_assignment(me); left = remaining(st)
+        if not asg or asg.get("kind") != "target" or left is None or left <= 10: return
+        p = project(); _, began = st.stall(p.get("stagnation_k", 6)); nxt = next_candidate(st)
+        n_open = sum(len(f["open"]) for f in st.frontier().values())
+        live = [r for r in st.runs.values() if r["status"] in LIVE and r.get("by") == me]
+        msg = (f"Stopped with {left:.0f} min left on {asg['id']} (target budget): {n_open} open question(s)"
+               + (f"; next open {nxt}" if nxt else "") + (f"; {len(live)} run(s) still queued or running" if live else "")
+               + ("; stalled: run `brief` for an outside review" if began else "") + ".")
+        print(json.dumps({"systemMessage": msg}), file=sys.__stdout__)
+    except Exception:
+        pass
+
 def cmd_worktree(a):
     """A checkout for a parallel agent: its own code branch, sharing the main checkout's log, runs, data and .venv."""
     main = rlog.main_root()
@@ -1707,6 +1723,7 @@ def main():
     x.add_argument("--timeout", type=float, metavar="MIN", help=f"stop waiting after MIN minutes (default {WAIT_MIN}; 0: until they end)")
     x = sp.add_parser("stop", help="stop queued or running runs (a reason on stdin is optional)"); x.add_argument("runs", nargs="+")
     x = sp.add_parser("_supervise", help=argparse.SUPPRESS); x.add_argument("run")
+    sp.add_parser("_stop_hook", help=argparse.SUPPRESS)
     x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", required=True, choices=VERDICTS)
     x.add_argument("-q", "--quiet", action="store_true", help="print only the minted solution ID")
     x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")

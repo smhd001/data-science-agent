@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 pos=(); wt=""
 while [ $# -gt 0 ]; do case "$1" in --worktree) wt="$2"; shift 2;; *) pos+=("$1"); shift;; esac; done
-mode=${pos[0]:-attended}; model=${pos[1]:-sonnet}
+mode=${pos[0]:-attended}; model=${pos[1]:-opus}         # subagents use Sonnet (.claude/settings.json)
 if [ -n "$wt" ]; then
   py=.venv/bin/python; [ -x "$py" ] || py=python3
   dir=$("$py" tools/research.py worktree "$wt" --quiet) || { echo "$dir"; exit 1; }

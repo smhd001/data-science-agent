@@ -1,8 +1,8 @@
 # Working in this repository
 
 The log is the record and `status` is the present. Start every session — and every time after the
-conversation is compacted — with `python tools/research.py status`; a new session or an agent taking over starts with
-`handoff`. Never read or write `research/log.jsonl` yourself: when no command answers a question about the record,
+conversation is compacted — with `python tools/research.py status` (in Claude Code a hook puts it in your context at
+start, resume and after compaction); a new session or an agent taking over starts with `handoff`. Never read or write `research/log.jsonl` yourself: when no command answers a question about the record,
 note it with `note --kind framework_issue`. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take
 only IDs, numbers and choices.
 
