@@ -3,6 +3,7 @@
 Writes the run contract to $RESEARCH_RUN_DIR: oof.csv (id, fold, y, predictions) and preds_test.csv (id,
 predictions); the CLI scores them with the protocol's metric. Predictions are `pred` for regression (the value) and
 binary (P of the protocol's second class), and `pred_<class>` per class for multiclass.
+Each finished fold is checkpointed: after `research.py run --resume R-...` the run skips the folds it already has.
 Config is composed with Hydra's compose API (never @hydra.main, which crashes on Python 3.14).
 """
 import os, sys, time
@@ -17,6 +18,7 @@ def main(argv):
     from hydra.utils import instantiate
     from omegaconf import OmegaConf
     from .data import loading
+    from . import checkpoint
     from .evaluation import checks, protocol, splits
     from .models.sk import predict
 
@@ -45,11 +47,17 @@ def main(argv):
         return feats, instantiate(cfg.model, task=task).fit(feats.transform(train[rows]), y[rows])
     def guess(feats, model, frame):
         return predict(model, feats.transform(frame), task, len(classes or [])).reshape(len(frame), width)
-    for tr, va in pairs:
-        feats, model = fit(tr)
-        oof[va] = guess(feats, model, train[va])
+    steps = len(pairs) + 1                                 # fits: one per fold, then the refit
+    for k, (tr, va) in enumerate(pairs):
+        saved = checkpoint.load(f"fold{k}")
+        if saved is not None and saved["oof"].shape == oof[va].shape:
+            oof[va] = saved["oof"]; print(f"fold {k}: restored from checkpoint")
+        else:
+            feats, model = fit(tr)
+            oof[va] = guess(feats, model, train[va]); checkpoint.save(f"fold{k}", oof=oof[va])
+        checkpoint.progress(k + 1, steps, "fit")
     feats, model = fit(np.ones(len(train), bool))          # test predictions: the protocol's refit_all recipe
-    test_pred = guess(feats, model, test)
+    test_pred = guess(feats, model, test); checkpoint.progress(steps, steps, "fit")
 
     cols = ["pred"] if width == 1 else [f"pred_{c}" for c in classes]
     folds = splits.fold_ids(pairs, len(train)); mask = folds >= 0

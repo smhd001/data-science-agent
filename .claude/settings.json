@@ -1,5 +1,6 @@
 {
   "autoMemoryEnabled": false,
+  "env": {"BASH_DEFAULT_TIMEOUT_MS": "600000"},
   "permissions": {
     "allow": [
       "Bash(python tools/research.py *)",

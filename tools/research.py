@@ -8,7 +8,8 @@ Free text (instructions, ideas, reasons) is read from stdin through a quoted her
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, os, platform, re, resource, shutil, socket, subprocess, sys, time
+import argparse, hashlib, json, os, platform, re, resource, shutil, signal, socket, subprocess, sys, time
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -28,15 +29,17 @@ def ident(x):
     if QUIET: print(x, file=sys.__stdout__)
 QUIET = False
 
+SRC = ROOT / "src"           # the package code the CLI imports; a run's supervisor points it at the run's snapshot
+
 def pkg() -> str:
-    found = [p.parent.name for p in (ROOT / "src").glob("*/train.py")]
+    found = [p.parent.name for p in SRC.glob("*/train.py")]
     if len(found) != 1: fail(f"expected one package with train.py under src/, found {found}")
     return found[0]
 
 def mod(name: str):
     """A module of the project package, e.g. mod("evaluation.metrics")."""
     import importlib
-    sys.path.insert(0, str(ROOT / "src"))
+    sys.path.insert(0, str(SRC))
     return importlib.import_module(f"{pkg()}.{name}")
 
 def project() -> dict:
@@ -154,13 +157,15 @@ def others_line(st) -> str:
     for x in st.assignments.values():
         if x.get("by") not in (None, me): latest[x["by"]] = x
     running = collections.Counter(r["by"] for r in st.runs.values() if r["status"] == "running" and r.get("by") not in (None, me))
+    queued = collections.Counter(r["by"] for r in st.runs.values() if r["status"] == "queued" and r.get("by") not in (None, me))
     out = []
-    for by in sorted(set(latest) | set(running)):
+    for by in sorted(set(latest) | set(running) | set(queued)):
         bits, x = [], latest.get(by)
         if x:
             left = (parse_t(x["until"]) - now()).total_seconds() / 60 if x.get("until") else None
             if left is None or left > 0: bits.append(f"{x['id']} " + (f"{left:.0f} min left" if left is not None else "no time limit"))
         if running[by]: bits.append(f"{running[by]} run{'s' if running[by] > 1 else ''} running")
+        if queued[by]: bits.append(f"{queued[by]} queued")
         if bits: out.append(f"{by}: " + ", ".join(bits))
     return "; ".join(out)
 
@@ -261,7 +266,7 @@ def validity(st, cfg, overrides, proto, data_hash):
         st = derive()
         if seen(st): return
         print(f"validity check for {proto['id']} on this data (first use)...")
-        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+        env = {"OMP_WAIT_POLICY": "passive", **os.environ, "PYTHONPATH": str(ROOT / "src")}     # it may overlap runs
         out = subprocess.run([sys.executable, "-m", f"{pkg()}.evaluation.validity", *overrides], cwd=ROOT, env=env,
                              capture_output=True, text=True)
         if out.returncode: fail("validity check crashed:\n" + out.stderr[-1500:])
@@ -350,14 +355,15 @@ def score_run(rdir: Path, proto: dict, ref_ids=None, bdir: Path | None = None) -
 
 def cmd_run(a):
     st = derive()
+    if a.resume: return resume(a, st)
+    if not a.experiment: fail("run needs an experiment: run E-... -- overrides  (or run --resume R-...)")
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
     if e["closed"]: fail(f"{a.experiment} is closed")
     if selftest_stale(st):
         fail("framework code (tools/) has no passing selftest: run `python tools/research.py selftest`")
     if git("status", "--porcelain", "--", "src", "configs", "tests"):
         fail("uncommitted changes in src/, configs/ or tests/. Commit them so the run has a code identity")
-    p = project(); cap = p.get("max_concurrent_runs", 1)
-    if sum(r["status"] == "running" for r in st.runs.values()) >= cap: fail(f"{cap} runs already running")
+    gpu_guard_available()
     overrides = [x for x in a.rest if x != "--"]
     sys.path.insert(0, str(ROOT / "src"))
     base = bdir = None
@@ -366,7 +372,7 @@ def cmd_run(a):
         if base["status"] != "succeeded": fail(f"{a.base} did not succeed")
         if not a.script: fail("--base needs --script: the script transforms the base run's predictions")
         if overrides: fail("--base runs take no overrides: they inherit the base run's protocol and data")
-        bdir = ROOT / "artifacts" / "runs" / base["id"]
+        bdir = RUNS / base["id"]
         if not (bdir / "oof.csv").exists() or not (bdir / "preds_test.csv").exists():
             fail(f"{a.base} has no oof.csv / preds_test.csv on this machine")
         proto = protocol(base["protocol"])
@@ -375,20 +381,16 @@ def cmd_run(a):
     else:
         cfg = compose(overrides)
         proto = protocol(cfg.protocol)
-        manifest_path = ROOT / "data" / "manifests" / "dataset.yaml"
-        import yaml
-        manifest = yaml.safe_load(manifest_path.read_text()) if manifest_path.exists() else {}
+        manifest = load_manifest()
         ok, msg = mod("evaluation.checks").data_usage(manifest, list(cfg.data.get("files", [])))
         if not ok: fail(f"data usage: {msg}")
         data_hash = data_identity(manifest, list(cfg.data.get("files", [])))
         validity(st, cfg, overrides, proto, data_hash)
-    ref_ids = None
-    if base:
-        import pandas as pd; ref_ids = pd.read_csv(bdir / "preds_test.csv").iloc[:, 0]
-    elif cfg.data.get("sample_submission") and (ROOT / cfg.data.sample_submission).exists():
-        import pandas as pd; ref_ids = pd.read_csv(ROOT / cfg.data.sample_submission).iloc[:, 0]
+    ref = None                        # the ids preds_test.csv must cover
+    if base: ref = bdir / "preds_test.csv"
+    elif cfg.data.get("sample_submission") and (ROOT / cfg.data.sample_submission).exists(): ref = ROOT / cfg.data.sample_submission
 
-    rid = new_id("R"); rdir = ROOT / "artifacts" / "runs" / rid; snap = rdir / "snapshot"
+    rid = new_id("R"); rdir = RUNS / rid; snap = rdir / "snapshot"
     shutil.copytree(ROOT / "src", snap / "src", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(ROOT / "configs", snap / "configs")
     if a.script:
@@ -397,34 +399,345 @@ def cmd_run(a):
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
     model = None if a.script else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
-    env = {**os.environ, "RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
-           **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir)} if base else {})}
-    t0 = time.time()
-    with open(rdir / "log.txt", "w") as log:
-        proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-        append("run_start", rid, e=e["id"], command=shown, overrides=overrides,
-               code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
-               protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash,
-               host=socket.gethostname(), pid=proc.pid, model=model, **({"base": base["id"]} if base else {}))
-        rc = proc.wait()
-    m = score_run(rdir, proto, ref_ids, bdir) if rc == 0 else {}       # the CLI scores every run
-    status = "succeeded" if rc == 0 and m.get("alignment", "ok") == "ok" else "failed"
-    tail = (rdir / "log.txt").read_text().strip().splitlines()[-4:]
-    arts = {f.name: hash_file(f) for f in rdir.iterdir() if f.is_file() and f.name != "log.txt"}
-    append("run_end", rid, status=status, score=m.get("score"), metrics=m,
-           resources={"seconds": round(time.time() - t0, 1),
-                      "max_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024)},
-           artifacts=arts, error=None if status == "succeeded" else (m.get("alignment") if rc == 0 else f"exit {rc}"),
-           **({"public_only": m.get("public_only")} if base else {}))
-    print(f"{rid} {status} in {time.time() - t0:.0f}s" + (f"  score {m['score']:.5f}" if m.get("score") is not None else "")
-          + (f"  public-only (validation predictions unchanged from {base['id']})" if m.get("public_only") else ""))
-    if status == "failed": print(f"  error: {m.get('alignment') if rc == 0 else f'exit {rc}'}")
+    launch = {"cmd": cmd, "protocol": proto, "ref_ids": str(ref) if ref else None, "base_dir": str(bdir) if bdir else None,
+              "data_files": None if base else list(cfg.data.get("files", [])),
+              "env": {"RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
+                      **({"RESEARCH_BASE_RUN": base["id"], "RESEARCH_BASE_DIR": str(bdir)} if base else {})}}
+    (rdir / "launch.json").write_text(json.dumps(launch, indent=1, default=str))
+    append("run_queued", rid, e=e["id"], command=shown, overrides=overrides,
+           code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
+           protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, host=socket.gethostname(),
+           model=model, timeout_min=a.timeout, **({"base": base["id"]} if base else {}))
+    launched(rid, a)
+
+def resume(a, st):
+    """Start a failed, stopped or timed-out run again in its own folder, with the code snapshot and command it was
+    launched with, and RESEARCH_RESUME=1 so the code can skip the steps it saved (train.py skips finished folds)."""
+    rid = a.resume; r = st.runs.get(rid) or fail(f"unknown run {rid}"); rdir = RUNS / rid
+    if a.experiment not in (None, r["e"]): fail(f"{rid} belongs to {r['e']}")
+    if r["status"] not in ("failed", "stopped", "timed_out"):
+        fail(f"{rid} is {r['status']}: only a failed, stopped or timed-out run resumes")
+    if a.script or a.base or a.rest: fail("--resume starts the run again as it was: no overrides, --script or --base")
+    if st.experiments[r["e"]]["closed"]: fail(f"{r['e']} is closed")
+    if r.get("host") != socket.gethostname(): fail(f"{rid} ran on {r.get('host')}: resume it there")
+    if not (rdir / "launch.json").exists(): fail(f"{rid} predates resumable runs (it has no launch.json): start a new run")
+    if selftest_stale(st): fail("framework code (tools/) has no passing selftest: run `python tools/research.py selftest`")
+    gpu_guard_available()
+    files = json.loads((rdir / "launch.json").read_text()).get("data_files")
+    if files is not None and data_identity(load_manifest(), files) != r["data_hash"]:
+        fail(f"the data changed since {rid} started: start a new run")
+    for f in ("supervisor.pid", "stop.json"): (rdir / f).unlink(missing_ok=True)
+    append("run_resumed", rid, **({"timeout_min": a.timeout} if a.timeout is not None else {}))
+    launched(rid, a)
+
+def launched(rid, a):
+    """Start the run's supervisor, say where the run stands, and with --wait wait for it."""
+    st = derive(); r = st.runs[rid]; cap = project().get("max_concurrent_runs", 1)
+    ahead, running = queue_position(st, r)
+    spawn_supervisor(rid); ident(rid)
+    print(f"{rid} launched" + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})"
+                               if running + ahead >= cap else "")
+          + ". It runs in the background and outlives this command and this session.")
+    if a.wait: sys.exit(wait_for([rid], WAIT_MIN))
+    print(f"  wait for it:  python tools/research.py wait {rid}   (up to {WAIT_MIN} min; `wait --timeout 0` waits "
+          "to the end: start that as a background command)")
+    print(f"  log:          artifacts/runs/{rid}/log.txt")
+
+
+# --------------------------------------------------------------------- runs in the background
+# `run` queues a run and starts its supervisor: a detached process (its own session, so closing the agent's shell
+# can't end it) that waits for a slot (max_concurrent_runs, and min_free_gpu_mb if set), starts the run in its own
+# process group, enforces --timeout, honours `stop`, then scores the run and records its end, as the launching agent.
+RUNS = ROOT / "artifacts" / "runs"
+LIVE = ("queued", "running")
+WAIT_MIN = 9                          # `wait` gives up after this by default: under a 10-minute tool-call limit
+NOT_ARTIFACTS = {"log.txt", "launch.json", "progress.json", "supervisor.txt", "supervisor.pid", "stop.json"}
+
+def load_manifest() -> dict:
+    import yaml
+    p = ROOT / "data" / "manifests" / "dataset.yaml"
+    return yaml.safe_load(p.read_text()) if p.exists() else {}
+
+def gpu_guard_available():
+    if project().get("min_free_gpu_mb") and not shutil.which("nvidia-smi"):
+        fail("min_free_gpu_mb is set in research/project.md, but there is no nvidia-smi to measure free GPU memory")
+
+def gpu_free_mb():
+    """The most free memory on any GPU, in MB (None if nvidia-smi gives no reading)."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=30)
+        vals = [float(x) for x in r.stdout.split() if re.fullmatch(r"\d+(\.\d+)?", x)]
+        return int(max(vals)) if r.returncode == 0 and vals else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+def alive(pid) -> bool:
+    """Whether a process exists on this machine (a finished one not yet reaped counts as gone)."""
+    try: os.kill(int(pid), 0)
+    except (ProcessLookupError, TypeError, ValueError): return False
+    except PermissionError: return True
+    try: return open(f"/proc/{int(pid)}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError): return True
+
+def write_atomic(p: Path, text: str):
+    """Readers never see a half-written file (a pid file is read while its supervisor may be rewriting it)."""
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp"); tmp.write_text(text); tmp.replace(p)
+
+def supervisor_pid(r):
+    """The pid of the run's live supervisor, else None."""
+    f = RUNS / r["id"] / "supervisor.pid"
+    try: pid = int(f.read_text())
+    except (OSError, ValueError): return None
+    if not alive(pid): return None
+    try: return pid if r["id"] in open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore") else None
+    except OSError: return pid       # no /proc: trust the pid
+
+def supervisor_alive(r) -> bool:
+    if supervisor_pid(r): return True
+    young = (now() - parse_t(r.get("queued_at") or r["t"])).total_seconds() < 30
+    return r["status"] == "queued" and young and not (RUNS / r["id"] / "supervisor.pid").exists()   # being spawned
+
+def spawn_supervisor(rid):
+    """Start the run's supervisor in its own session and outside this process's tree (an intermediate process starts
+    it and exits), so neither closing the agent's shell nor a tool killing this command's process tree ends it."""
+    rdir = RUNS / rid; env = {**os.environ, "RESEARCH_AGENT": agent()}
+    cmd = [sys.executable, str(Path(__file__).resolve()), "_supervise", rid]
+    rfd, wfd = os.pipe(); mid = os.fork()
+    if mid == 0:
+        try:
+            os.close(rfd)
+            with open(rdir / "supervisor.txt", "a") as out:
+                p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+            os.write(wfd, str(p.pid).encode())
+        finally:
+            os._exit(0)
+    os.close(wfd); pid = os.read(rfd, 32).decode(); os.close(rfd); os.waitpid(mid, 0)
+    if not pid: fail(f"could not start the supervisor of {rid}; see artifacts/runs/{rid}/supervisor.txt, then `reconcile`")
+    write_atomic(rdir / "supervisor.pid", pid)
+
+def on_host(st, status):
+    h = socket.gethostname()
+    return [r for r in st.runs.values() if r["status"] == status and r.get("host") == h]
+
+def queue_position(st, r) -> tuple[int, int]:
+    """(supervised queued runs ahead of r, runs running) on this machine; queue order is log order."""
+    ahead = [q for q in on_host(st, "queued") if q["_qi"] < r["_qi"] and supervisor_alive(q)]
+    return len(ahead), len([x for x in on_host(st, "running") if alive(x.get("pid"))])
+
+def blocked(st, r):
+    """Why queued run r can't start yet; None when it can."""
+    p = project(); cap = p.get("max_concurrent_runs", 1)
+    ahead, running = queue_position(st, r)
+    if running + ahead >= cap: return f"waiting for a slot: {running} running, {ahead} queued ahead (max_concurrent_runs {cap})"
+    need = p.get("min_free_gpu_mb")
+    if need:
+        recent = [x["id"] for x in on_host(st, "running") if (now() - parse_t(x["started"])).total_seconds() < 60]
+        if recent: return f"waiting: {recent[-1]} started under a minute ago, and its GPU memory may not show yet"
+        free = gpu_free_mb()
+        if free is None: return "waiting: nvidia-smi gives no reading of free GPU memory"
+        if free < need: return f"waiting for GPU memory: {free} MB free, min_free_gpu_mb {need}"
+    return None
+
+@contextmanager
+def queue_lock():
+    """One supervisor at a time decides on and records a start, so the slots are never over-filled."""
+    import fcntl
+    RUNS.mkdir(parents=True, exist_ok=True)
+    with open(RUNS / ".queue.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); yield
+
+def kill_group(pid, grace=10):
+    """End a run's process group, workers included: SIGTERM, then SIGKILL after `grace` seconds."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try: os.killpg(int(pid), sig)
+        except ProcessLookupError: return
+        except PermissionError:
+            try: os.kill(int(pid), sig)
+            except OSError: return
+        t = time.time()
+        while time.time() - t < grace and alive(pid): time.sleep(0.2)
+
+def read_progress(rdir: Path) -> dict:
+    """progress.json, which the run's code rewrites as it goes: {"done": 3, "total": 6, "unit": "fold"}."""
+    try: return json.loads((rdir / "progress.json").read_text()) or {}
+    except (OSError, ValueError): return {}
+
+def last_line(p: Path) -> str:
+    try:
+        with open(p, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 4096)); lines = f.read().decode(errors="ignore").strip().splitlines()
+        return lines[-1].strip() if lines else ""
+    except OSError:
+        return ""
+
+def stop_reason(rdir: Path) -> str:
+    try: s = json.loads((rdir / "stop.json").read_text())
+    except (OSError, ValueError): return "stopped: the supervisor was terminated"
+    return f"stopped by {s.get('by')}" + (f": {s['reason']}" if s.get("reason") else "")
+
+def dur(s: float) -> str:
+    s = int(s); return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+def live_line(r, log=False) -> str:
+    """A queued or running run in one line: why it waits, or its elapsed time, progress and ETA."""
+    rdir = RUNS / r["id"]; host = socket.gethostname()
+    out = r["id"] + (f"@{r['host']}" if r.get("host") != host else "")
+    if r["status"] == "queued":
+        why = last_line(rdir / "supervisor.txt"); out += f"  {why[9:] if why[:2].isdigit() else 'waiting to start'}"
+    else:
+        el = (now() - parse_t(r["started"])).total_seconds(); pr = read_progress(rdir); bits = [dur(el)]
+        if pr.get("total"):
+            d, n, d0 = pr.get("done") or 0, pr["total"], r.get("progress_from") or 0
+            bits.append(f"{pr.get('unit') or 'step'} {d}/{n}")
+            if n > d > d0: bits.append(f"ETA {dur(el * (n - d) / (d - d0))}")
+        if r.get("timeout_min"): bits.append(f"timeout {r['timeout_min']:g}m")
+        if (r.get("attempts") or 1) > 1: bits.append(f"attempt {r['attempts']}")
+        out += "  " + ", ".join(bits)
+    if r.get("host") == host and not supervisor_alive(r): out += "  -- nothing supervises it: run `reconcile`"
+    out += f"  ({r['by']})" if r.get("by") else ""
+    tail = last_line(rdir / "log.txt") if log and r["status"] == "running" else ""
+    return out + (f"\n      last log line: {tail[:130]}" if tail else "")
+
+def resumable(r) -> bool:
+    return (RUNS / r["id"] / "launch.json").exists() and (
+        r["status"] in ("stopped", "timed_out") or re.match(r"exit -\d|process gone", r.get("error") or "") is not None)
+
+def report_end(r):
+    m = r.get("metrics") or {}; ok = r["status"] == "succeeded"; secs = (r.get("resources") or {}).get("seconds")
+    print(f"{r['id']} {r['status']}" + (f" in {secs:.0f}s" if secs is not None else "")
+          + (f"  score {r['score']:.5f}" if r.get("score") is not None else "")
+          + (f"  public-only (validation predictions unchanged from {r['base']})" if r.get("public_only") else ""))
+    if not ok and r.get("error"): print(f"  error: {r['error']}")
     if (m.get("drift") or {}).get("notable"):
         print("  note: test predictions sit elsewhere than validation predictions: "
               + ", ".join(f"{k} {v}" for k, v in m["drift"].items() if k != "notable"))
-    for line in tail[-(2 if status == "succeeded" else 4):]: print("  " + line[:150])
-    print(f"  full log: artifacts/runs/{rid}/log.txt")
-    if status == "failed": sys.exit(1)
+    log = RUNS / r["id"] / "log.txt"
+    for line in (log.read_text(errors="ignore").strip().splitlines() if log.exists() else [])[-(2 if ok else 4):]:
+        print("  " + line[:150])
+    print(f"  full log: artifacts/runs/{r['id']}/log.txt")
+    if resumable(r): print(f"  continue it where it stopped: run --resume {r['id']}")
+
+def wait_for(ids, minutes) -> int:
+    """Wait until the runs end (exit 0 if all succeeded, else 1) or `minutes` pass (exit 3; the runs go on)."""
+    t0 = time.time(); pending = list(ids); rc = 0; host = socket.gethostname(); lost = dict.fromkeys(ids, 0)
+    while True:
+        st = derive()
+        for rid in list(pending):
+            r = st.runs[rid]
+            if r["status"] not in LIVE:
+                report_end(r); pending.remove(rid); rc = rc or int(r["status"] != "succeeded")
+                continue
+            lost[rid] = lost[rid] + 1 if r.get("host") == host and not supervisor_alive(r) else 0
+            if lost[rid] >= 3:                       # three looks in a row, not one unlucky read
+                print(f"{rid} is {r['status']}, but nothing supervises it: run `reconcile`"); pending.remove(rid); rc = 1
+        if not pending: return rc
+        if minutes and time.time() - t0 >= 60 * minutes:
+            print(f"still going after {minutes:g} min (the runs go on):")
+            for rid in pending: print(f"  {st.runs[rid]['status']:8s} {live_line(st.runs[rid], log=True)}")
+            print("  `wait` again, or start `wait --timeout 0` as a background command to hear when they end")
+            return 3
+        time.sleep(0.5 if time.time() - t0 < 60 else 2)
+
+def cmd_wait(a):
+    st = derive()
+    for rid in a.runs:
+        if rid not in st.runs: fail(f"unknown run {rid}")
+    ids = a.runs or [r["id"] for r in st.runs.values() if r["status"] in LIVE and r.get("by") == agent()]
+    if not ids: print(f"no queued or running runs of yours ({agent()})"); return
+    sys.exit(wait_for(ids, WAIT_MIN if a.timeout is None else a.timeout))
+
+def cmd_stop(a):
+    st = derive(); host = socket.gethostname()
+    for rid in a.runs:
+        r = st.runs.get(rid) or fail(f"unknown run {rid}")
+        if r["status"] not in LIVE: fail(f"{rid} is {r['status']}, not queued or running")
+        if r.get("host") != host: fail(f"{rid} runs on {r['host']}: stop it there")
+    reason = stdin_text(CAP_SHORT, "a reason", required=False)
+    for rid in a.runs:
+        r = st.runs[rid]; rdir = RUNS / rid
+        (rdir / "stop.json").write_text(json.dumps({"by": agent(), "reason": reason}))
+        pid = supervisor_pid(r)
+        if pid: os.kill(pid, signal.SIGTERM)                 # the supervisor ends the run and records it
+        else:                                                # nothing supervises it: end it from here
+            if r["status"] == "running" and r.get("pid"): kill_group(r["pid"])
+            append("run_end", rid, status="stopped", error=stop_reason(rdir))
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        st = derive()
+        if all(st.runs[rid]["status"] not in LIVE for rid in a.runs): break
+        time.sleep(0.3)
+    for rid in a.runs:
+        r = st.runs[rid]
+        print(f"{rid} {r['status']}" + ("  (still ending: see `status`)" if r["status"] in LIVE else "")
+              + (f"; continue it later: run --resume {rid}" if resumable(r) and r.get("attempts") else ""))
+
+def cmd__supervise(a):
+    """A run's supervisor (`run`, `run --resume` and `reconcile` start it). Its output goes to supervisor.txt."""
+    global SRC
+    rid = a.run; rdir = RUNS / rid; L = json.loads((rdir / "launch.json").read_text())
+    SRC = rdir / "snapshot" / "src"                         # score with the code the run was launched with
+    stop = []; signal.signal(signal.SIGTERM, lambda *_: stop.append(1)); signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    said = [None]
+    def say(msg):
+        if msg != said[0]: print(f"{iso(now())[11:19]} {msg}", flush=True); said[0] = msg
+    child = None
+    try:
+        while True:                                          # 1. wait for a slot
+            with queue_lock():
+                st = derive(); r = st.runs.get(rid)
+                if not r or r["status"] != "queued": return say(f"nothing to do: the run is {r and r['status']}")
+                if stop: append("run_end", rid, status="stopped", error=stop_reason(rdir)); return say("stopped in the queue")
+                why = blocked(st, r)
+                if not why: child, t0, attempt = start(rid, rdir, L, r); break
+            say(why); time.sleep(2)
+        say(f"started attempt {attempt}: pid {child.pid}")
+        limit, end = 60 * (r.get("timeout_min") or 0), None  # 2. watch
+        while True:
+            try: rc = child.wait(timeout=1); break
+            except subprocess.TimeoutExpired: pass
+            if stop or (limit and time.time() - t0 > limit):
+                end = ("stopped", stop_reason(rdir)) if stop else ("timed_out", f"timed out after {r['timeout_min']:g} min")
+                say(end[1]); kill_group(child.pid); rc = child.wait(); break
+        finish(rid, rdir, L, rc, end, t0); say(f"recorded the end (exit {rc})")   # 3. score and record
+    except Exception as ex:
+        import traceback; traceback.print_exc()
+        if child and child.poll() is None: kill_group(child.pid)
+        if derive().runs.get(rid, {}).get("status") in LIVE:
+            append("run_end", rid, status="failed", error=f"supervisor: {ex!r}"[:CAP_SHORT])
+
+def start(rid, rdir, L, r):
+    attempt = (r.get("attempts") or 0) + 1
+    # every run gets all the cores; when runs overlap the OS shares them, and passive waiting keeps OpenMP threads
+    # (HistGradientBoosting, LightGBM, XGBoost) from spinning on cores the others need. Set it yourself to override.
+    env = {"OMP_WAIT_POLICY": "passive", **{k: v for k, v in os.environ.items() if k != "RESEARCH_RESUME"}}
+    env.update(L["env"], RESEARCH_ATTEMPT=str(attempt), **({"RESEARCH_RESUME": "1"} if attempt > 1 else {}))
+    done0 = read_progress(rdir).get("done") or 0
+    with open(rdir / "log.txt", "a" if attempt > 1 else "w") as log:
+        if attempt > 1: log.write(f"\n--- attempt {attempt}: resumed (RESEARCH_RESUME=1) ---\n"); log.flush()
+        child = subprocess.Popen(L["cmd"], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+    write_atomic(rdir / "supervisor.pid", str(os.getpid()))
+    append("run_start", rid, pid=child.pid, progress_from=done0)       # attempts: derive counts the starts
+    return child, time.time(), attempt
+
+def finish(rid, rdir, L, rc, end, t0):
+    """Score the run from the files it wrote (the CLI scores every run) and record its end."""
+    bdir = Path(L["base_dir"]) if L.get("base_dir") else None; m = {}
+    if end: status, err = end
+    else:
+        ref = None
+        if L.get("ref_ids") and Path(L["ref_ids"]).exists():
+            import pandas as pd; ref = pd.read_csv(L["ref_ids"]).iloc[:, 0]
+        m = score_run(rdir, L["protocol"], ref, bdir) if rc == 0 else {}
+        status = "succeeded" if rc == 0 and m.get("alignment", "ok") == "ok" else "failed"
+        err = None if status == "succeeded" else (m.get("alignment") if rc == 0 else f"exit {rc}")
+    arts = {f.name: hash_file(f) for f in rdir.iterdir() if f.is_file() and f.name not in NOT_ARTIFACTS}
+    append("run_end", rid, status=status, score=m.get("score"), metrics=m,
+           resources={"seconds": round(time.time() - t0, 1),
+                      "max_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024)},
+           artifacts=arts, error=err, **({"public_only": m.get("public_only")} if bdir else {}))
 
 
 # --------------------------------------------------------------------- closing and promoting
@@ -432,6 +745,8 @@ def cmd_close(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
     if e["closed"]: fail(f"{a.experiment} is already closed")
+    live = [r for r in e["runs"] if st.runs[r]["status"] in LIVE]
+    if live: fail(f"{', '.join(live)} still queued or running: `wait` for them, or `stop` them, before closing")
     reason = stdin_text(CAP_SHORT, "a reason for the verdict")
     runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
     append("verdict", None, q=e["q"], value=a.verdict, evidence=[r["id"] for r in runs], reason=reason, e=e["id"])
@@ -776,8 +1091,8 @@ def cmd_status(a):
     if c.get("deadline") and c.get("started_at"):
         s0, d0 = parse_t(c["started_at"]), parse_t(c["deadline"])
         if now() >= s0 + 0.9 * (d0 - s0) and not st.finals: print("final       90% of contest time elapsed: nominate with `final V-...`")
-    live = [r for r in st.runs.values() if r["status"] == "running"]
-    if live: print("running     " + ", ".join(f"{r['id']}@{r['host']}" + (f" ({r['by']})" if r.get("by") else "") for r in live))
+    for r in sorted((r for r in st.runs.values() if r["status"] in LIVE), key=lambda r: (r["status"] != "running", r["_qi"] if "_qi" in r else 0)):
+        print(f"{r['status']:12s}{live_line(r)}")
     if selftest_stale(st): print("selftest    tools/ has no passing selftest: `run` refuses until `selftest` passes")
     open_f = [q for q in st.questions.values() if q.get("origin") == "protocol-check" and not q["verdicts"]]
     if open_f:
@@ -805,7 +1120,8 @@ def cmd_show(a):
     ent = (st.questions.get(i) or st.experiments.get(i) or st.runs.get(i) or st.solutions.get(i) or st.assignments.get(i))
     if not ent: fail(f"unknown id {i}")
     skip = {"env", "verdicts", "type", "ref", "artifacts", "metrics", "features"}
-    print("  ".join(f"{k}={v}" for k, v in ent.items() if k not in skip and v not in (None, [], {}, ""))[:900])
+    print("  ".join(f"{k}={v}" for k, v in ent.items() if k not in skip and not k.startswith("_") and v not in (None, [], {}, ""))[:900])
+    if i in st.runs and ent["status"] in LIVE: print(f"  {ent['status']}: {live_line(ent, log=True)}")
     if i in st.questions:
         for v in st.verdicts(i): print(f"  {v['t'][:16]} {v['value']:11s} {v.get('reason', '')[:110]}")
         best = st.best()
@@ -887,14 +1203,22 @@ def cmd_report(a):
             print(f"## {kind.replace('_', ' ').title()}s\n"); [print(f"- {n['t'][:10]} {n['text']}") for n in ns]; print()
 
 def cmd_reconcile(a):
+    """Runs left without a supervisor (a reboot, a killed process): a queued one gets a new supervisor; one whose
+    process is gone is marked failed (`run --resume` continues it)."""
     st = derive(); host = socket.gethostname(); n = 0
     for r in st.runs.values():
-        if r["status"] != "running": continue
-        if r["host"] != host: print(f"{r['id']} runs on {r['host']}: can't verify from here"); continue
-        alive = Path(f"/proc/{r['pid']}").exists()
-        if not alive:
-            append("run_end", r["id"], status="failed", error="process gone (reconciled)"); n += 1
-            print(f"{r['id']} was not running: marked failed")
+        if r["status"] not in LIVE: continue
+        if r.get("host") != host: print(f"{r['id']} runs on {r.get('host')}: can't verify from here"); continue
+        rid, launch = r["id"], (RUNS / r["id"] / "launch.json").exists()
+        if supervisor_alive(r) or (not launch and alive(r.get("pid"))): continue     # (runs from before supervisors)
+        if r["status"] == "queued" and launch:
+            spawn_supervisor(rid); n += 1; print(f"{rid} was queued with no supervisor: started a new one")
+        elif r["status"] == "running" and alive(r.get("pid")):
+            print(f"{rid} still runs (pid {r['pid']}), but nothing supervises it, so nothing will score it: "
+                  f"`stop {rid}`, then `run --resume {rid}`")
+        else:
+            append("run_end", rid, status="failed", error="process gone (reconciled)"); n += 1
+            print(f"{rid} was not running: marked failed" + (f"; `run --resume {rid}` continues it" if launch else ""))
     print(f"reconciled {n} run(s)")
 
 def cmd_worktree(a):
@@ -950,9 +1274,17 @@ def main():
     x.add_argument("-q", "--quiet", action="store_true", help="print only the new ID")
     x.add_argument("--compare"); x.add_argument("--until"); x.add_argument("--budget", default="target", choices=["target", "cap"])
     x.add_argument("--submissions", type=int, default=0)
-    x = sp.add_parser("run"); x.add_argument("experiment"); x.add_argument("--script", action="store_true")
+    x = sp.add_parser("run"); x.add_argument("experiment", nargs="?"); x.add_argument("--script", action="store_true")
     x.add_argument("--base", metavar="R-ID", help="post-process this run's predictions (with --script; the CLI scores the result)")
+    x.add_argument("--resume", metavar="R-ID", help="start a failed, stopped or timed-out run again in its folder (RESEARCH_RESUME=1)")
+    x.add_argument("--timeout", type=float, metavar="MIN", help="stop the run if it runs longer than MIN minutes")
+    x.add_argument("--wait", action="store_true", help=f"then wait for it, as `wait` does (up to {WAIT_MIN} min)")
+    x.add_argument("-q", "--quiet", action="store_true", help="print only the run ID")
     x.add_argument("rest", nargs="*", help="config overrides, best given after --")
+    x = sp.add_parser("wait", help="wait for runs to end (default: your queued and running runs)"); x.add_argument("runs", nargs="*")
+    x.add_argument("--timeout", type=float, metavar="MIN", help=f"stop waiting after MIN minutes (default {WAIT_MIN}; 0: until they end)")
+    x = sp.add_parser("stop", help="stop queued or running runs (a reason on stdin is optional)"); x.add_argument("runs", nargs="+")
+    x = sp.add_parser("_supervise", help=argparse.SUPPRESS); x.add_argument("run")
     x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", required=True, choices=VERDICTS)
     x.add_argument("-q", "--quiet", action="store_true", help="print only the minted solution ID")
     x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")

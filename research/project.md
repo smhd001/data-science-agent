@@ -16,7 +16,9 @@ contest:
     url: null               # queue: the platform's submission page, for `uploader-prompt`
   external_data_allowed: false
   pretrained_allowed: true
-max_concurrent_runs: 2
+max_concurrent_runs: 2     # runs at once on this machine, all agents together; `run` queues the rest. Each run gets
+                           # every core, shared when runs overlap; lower it when memory, not CPU, is the limit
+min_free_gpu_mb: null      # GPU guard (opt-in): a queued run starts only when a GPU has this much free memory
 stagnation_k: 6
 promotion_judge: null      # local | public_when_scored | both. Decide at bootstrap: is the public leaderboard large and
                            # representative of the private one, and are submissions plentiful? promote refuses until set

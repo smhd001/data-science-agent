@@ -49,6 +49,19 @@ Post-process an earlier run's predictions with `run E-… --base R-… --script`
 `$RESEARCH_BASE_DIR/{oof,preds_test}.csv` and writes `preds_test.csv` (and `oof.csv` if the transform applies to
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
 
+## Runs
+`run` checks and records a run, queues it and returns its ID; the run goes on in the background and outlives the
+command and your session. `wait [R-…]` (default: your runs) waits until they end and prints their results, for up to
+9 minutes: give the shell call a 10-minute limit. If a run is still going, it says how far it is. For a longer run,
+start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
+`run … --wait` is `run`, then `wait`.
+`max_concurrent_runs` runs go at once on this machine (all agents together) and the rest wait in order; each gets every
+core, shared when runs overlap. `min_free_gpu_mb` (opt-in) also holds a queued run until a GPU has that much free memory. `status` shows each run's progress and ETA, or why it waits.
+`stop R-…` ends a queued or running run; `run … --timeout MIN` ends one that runs longer. `run --resume R-…` starts a
+stopped, timed-out or crashed run again in its folder, with its code and command and `RESEARCH_RESUME=1`: `train.py`
+skips the folds it saved. A long `--script` run does the same with the package's `checkpoint` module: `progress(done,
+total)` for the ETA, `save` / `load` for finished steps. After a reboot or a killed process, run `reconcile`.
+
 ## Working alongside other agents
 Each agent works in its own checkout: `./launch.sh attended opus --worktree NAME` (for another tool:
 `python tools/research.py worktree NAME`, then start it in `../<repo>-NAME`). The log, runs, data and `.venv` are
@@ -84,6 +97,7 @@ next open question — keep going while time remains and the frontier has candid
 | `status [--full]`, `show ID`, `search terms`, `report`, `brief` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-… --script` | run (stdin script) |
+| `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x`, `final V-…`, `uploader-prompt` | contest |
 | `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |

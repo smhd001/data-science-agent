@@ -2,7 +2,7 @@
 
 ```bash
 uv venv && uv pip install -e ".[dev]"      # or: python -m venv .venv && pip install -e ".[dev]"
-python tools/research.py selftest          # ~2 minutes; must pass before anything else
+python tools/research.py selftest          # ~4 minutes; must pass before anything else
 ./launch.sh                                # attended session;  ./launch.sh unattended  for overnight work
 ./launch.sh attended opus --worktree b     # a second agent in ../<repo>-b: own code branch, shared log, runs and data
 ```

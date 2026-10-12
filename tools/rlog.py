@@ -261,9 +261,19 @@ def derive() -> State:
             st.questions[e["q"]]["verdicts"].append(e)
         elif t == "experiment":
             st.experiments[ref] = {**e, "id": ref, "runs": [], "closed": None}
-        elif t == "run_start":
-            st.runs[ref] = {**e, "id": ref, "status": "running"}
+        elif t == "run_queued":                 # a run waits for its supervisor to start it (queue order: _qi)
+            st.runs[ref] = {**e, "id": ref, "status": "queued", "_qi": i, "queued_at": e["t"], "attempts": 0}
             if e["e"] in st.experiments: st.experiments[e["e"]]["runs"].append(ref)
+        elif t == "run_start":
+            if ref in st.runs:
+                st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env", "by", "_i")})
+            else:                               # logs from before queued runs
+                st.runs[ref] = {**e, "id": ref}
+                if e["e"] in st.experiments: st.experiments[e["e"]]["runs"].append(ref)
+            r = st.runs[ref]; r.update(status="running", started=e["t"], attempts=r.get("attempts", 0) + 1)
+        elif t == "run_resumed" and ref in st.runs:     # back in the queue, in the same folder (attempts counts starts)
+            r = st.runs[ref]; r.update(status="queued", _qi=i, queued_at=e["t"], **({"timeout_min": e["timeout_min"]} if "timeout_min" in e else {}))
+            for k in ("score", "metrics", "error", "ended", "public_only", "resources", "artifacts"): r.pop(k, None)
         elif t == "run_end" and ref in st.runs:
             st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env", "by")})
             st.runs[ref]["ended"] = e["t"]

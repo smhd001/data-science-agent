@@ -1,5 +1,5 @@
 """Self-test: the whole lifecycle on a synthetic contest, in a throwaway copy of this repository."""
-import json, os, re, shutil, subprocess, sys, tempfile, textwrap
+import json, os, re, shutil, signal, subprocess, sys, tempfile, textwrap, time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2]
@@ -36,6 +36,11 @@ def main():
         def halves(train, target, **_):          # a contest split: train on the first half of the rows
             first = np.arange(len(train)) < len(train) // 2
             return [(first, ~first)]
+        import time
+        from ..data.features import TabularFeatures
+        class SlowFeatures(TabularFeatures):     # features that take a while to fit, for the long-run checks
+            def fit(self, df):
+                time.sleep(1.5); return super().fit(df)
         """))
     (pkgdir / "evaluation" / "protocols" / "proto-001.yaml").write_text(textwrap.dedent("""\
         supersedes: null
@@ -77,6 +82,7 @@ def main():
           external_data_allowed: false
           pretrained_allowed: true
         max_concurrent_runs: 2
+        min_free_gpu_mb: null
         stagnation_k: 2
         promotion_judge: local
         primary_protocol: proto-001
@@ -95,6 +101,7 @@ def main():
         "data/cls.yaml": "train: data/raw/train_cls.csv\ntest: data/raw/test_cls.csv\nsample_submission: data/raw/sample_cls.csv\n"
                          "id: id\ntarget: band\nsubmission: label\n" + FILES,
         "features/tabular.yaml": f"_target_: {pkg}.data.features.TabularFeatures\n_partial_: true\n",
+        "features/slow.yaml": f"_target_: {pkg}.evaluation.custom.SlowFeatures\n_partial_: true\n",
         "model/constant.yaml": f"_target_: {pkg}.models.sk.build\nkind: constant\n",
         "model/linear.yaml": f"_target_: {pkg}.models.sk.build\nkind: linear\n",
         "model/hgb.yaml": f"_target_: {pkg}.models.sk.build\nkind: hgb\nmax_iter: 200\n",
@@ -105,7 +112,8 @@ def main():
     }.items():
         p = repo / "configs" / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
 
-    def rs(*args, stdin="", cwd=None, agent=None, extra_env=None):
+    def rs(*args, stdin="", cwd=None, agent=None, extra_env=None, wait=True):
+        if wait and args[:1] == ("run",): args = ("run", "--wait", *args[1:])   # runs are detached; most checks want the end
         env = {**os.environ, **({"RESEARCH_AGENT": agent} if agent else {}), **(extra_env or {})}
         p = subprocess.run([sys.executable, "tools/research.py", *args], cwd=cwd or repo, input=stdin, capture_output=True,
                            text=True, env=env)
@@ -422,6 +430,140 @@ def main():
     rc, out = rs("amend", qev, "--set", "axis=nonsense", stdin="a typo")
     check("amend refuses a value outside a field's choices", rc != 0 and "must be one of" in out, out)
     setting("via", "manual")
+
+    # --- long runs: detached and queued, followed with progress and ETA, stopped, timed out, resumed from checkpoints
+    RUNS = repo / "artifacts" / "runs"
+    def running(pid):                         # exists and isn't a zombie
+        try: os.kill(int(pid), 0)
+        except (ProcessLookupError, TypeError, ValueError): return False
+        try: return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError: return True
+    def until(cond, secs=60):
+        t = time.time()
+        while time.time() - t < secs:
+            if cond(): return True
+            time.sleep(0.2)
+        return False
+    def events(kind, rid):
+        out = []
+        for l in log.read_text().splitlines():
+            if f'"type":"{kind}"' in l and f'"ref":"{rid}"' in l:
+                try: out.append(json.loads(l))
+                except ValueError: pass
+        return out
+    def done(rid):
+        try: return json.loads((RUNS / rid / "progress.json").read_text()).get("done", 0)
+        except (OSError, ValueError): return 0
+    def launch(*args, **kw):
+        rc, out = rs("run", *args, wait=False, **kw); return (ids(out, "R") or ["R-NONEXX"])[0], rc, out
+    slow = textwrap.dedent("""\
+        import json, os, subprocess, time
+        o = os.environ["RESEARCH_RUN_DIR"]
+        open(f"{o}/worker.pid", "w").write(str(subprocess.Popen(["sleep", "300"]).pid))   # a worker in the run's group
+        json.dump({"done": 1, "total": 4, "unit": "step"}, open(f"{o}/progress.json", "w"))
+        time.sleep(300)
+        """)
+    median = textwrap.dedent("""\
+        import os, pandas as pd
+        o = os.environ["RESEARCH_RUN_DIR"]; tr, te = pd.read_csv("data/raw/train.csv"), pd.read_csv("data/raw/test.csv")
+        tr = tr.sort_values("created"); va = tr.tail(len(tr) // 5); med = tr.head(len(tr) - len(va))["y"].median()
+        pd.DataFrame({"id": va["id"], "fold": 0, "y": va["y"], "pred": med}).to_csv(f"{o}/oof.csv", index=False)
+        pd.DataFrame({"id": te["id"], "pred": med}).to_csv(f"{o}/preds_test.csv", index=False)
+        print("OMP_WAIT_POLICY", os.environ.get("OMP_WAIT_POLICY"))
+        """)
+    setting("max_concurrent_runs", 1)
+    qsl, qck = new_ids(rs("ideas", stdin="model | A slow scripted model\nmodel | Linear on slow features, interrupted and resumed\n")[1])
+    esl = rs("new", "E", qsl, "--quiet")[1].strip()
+    t0 = time.time(); r1, rc, out = launch(esl, "--script", stdin=slow)
+    check("`run` returns at once with the run ID; the run goes on in the background",
+          rc == 0 and time.time() - t0 < 30 and until(lambda: done(r1) == 1, 30), out)
+    r2, rc, out = launch(esl, "--script", stdin=median); r3, rc3, out3 = launch(esl, "--script", stdin=median)
+    check("runs beyond max_concurrent_runs wait in a queue", rc == 0 and "queued: 1 running, 0 ahead" in out
+          and "1 ahead" in out3, out + out3)
+    rc, st = rs("status")
+    check("status shows a running run's progress and ETA, and the queue",
+          re.search(rf"(?m)^running +{r1} .*step 1/4, ETA", st) is not None and re.search(rf"(?m)^queued +{r2} ", st) is not None, st)
+    rc, out = rs("wait", r1, "--timeout", "0.05")
+    check("`wait --timeout` gives up, saying the run goes on and how far it is", rc == 3 and "still going" in out and "step 1/4" in out, out)
+    rc, out = rs("close", esl, "--verdict", "skip", stdin="Not yet.")
+    check("close refuses while the experiment has queued or running runs", rc != 0 and "still queued or running" in out, out)
+    rc, out = rs("stop", r3, stdin="Not needed.")
+    check("stop takes a queued run out of the queue before it starts", rc == 0 and f"{r3} stopped" in out and not events("run_start", r3), out)
+    pid1 = (events("run_start", r1) or [{}])[0].get("pid"); wpid = int((RUNS / r1 / "worker.pid").read_text())
+    rc, out = rs("stop", r1, stdin="Too slow for the selftest.")
+    check("stop ends a running run and the workers it started", rc == 0 and f"{r1} stopped" in out
+          and until(lambda: not running(pid1) and not running(wpid), 15), out)
+    rc, out = rs("wait", r2)
+    check("a queued run starts when a slot frees up; `wait` reports its result", rc == 0 and f"{r2} succeeded" in out
+          and score_in(out) is not None, out)
+    check("runs get passive OpenMP waiting, so overlapping runs share the cores instead of fighting over them",
+          "OMP_WAIT_POLICY passive" in (RUNS / r2 / "log.txt").read_text())
+    def tree(pid):                            # pid and all its descendants, as a tool's tree-kill finds them
+        kids = {}
+        for d in Path("/proc").iterdir():
+            try: kids.setdefault(int(open(d / "stat").read().rsplit(")", 1)[1].split()[1]), []).append(int(d.name))
+            except (OSError, ValueError, IndexError): pass
+        out, todo = [], [pid]
+        while todo: p = todo.pop(); out.append(p); todo += kids.get(p, [])
+        return out
+    before = set(os.listdir(RUNS)); new_run = lambda: next((r for r in os.listdir(RUNS) if r not in before and done(r) == 1), None)
+    cli = subprocess.Popen([sys.executable, "tools/research.py", "run", "--wait", esl, "--script"], cwd=repo, stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    cli.stdin.write(slow); cli.stdin.close()
+    until(lambda: new_run() is not None, 30); rk = new_run() or "R-NONEXX"
+    for p in tree(cli.pid):
+        try: os.kill(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+    cli.wait(); time.sleep(1)
+    rc, st = rs("status")
+    check("killing the command that started a run, with its whole process tree, leaves the run going",
+          re.search(rf"(?m)^running +{rk} ", st) is not None and "reconcile" not in st, st)
+    rs("stop", rk, stdin="Done checking.")
+    rc, out = rs("run", esl, "--script", "--timeout", "0.05", stdin=slow)
+    check("--timeout ends a run that runs too long", rc == 1 and "timed_out" in out and "timed out after 0.05 min" in out, out)
+
+    setting("max_concurrent_runs", 2)
+    eck = rs("new", "E", qck, "--quiet")[1].strip(); ov = ("--", "model=linear", "features=slow", "protocol=proto-roll")
+    rref, _, _ = launch(eck, *ov); rint, _, out = launch(eck, *ov)
+    started = until(lambda: done(rint) >= 1, 90)
+    rc, out = rs("stop", rint, stdin="Interrupt it to check resuming.")
+    check("train.py reports progress per fit; a run can be stopped between fits", started and f"{rint} stopped" in out, out)
+    rc, out = rs("run", "--resume", rint); rc2, out2 = rs("wait", rref)
+    text = (RUNS / rint / "log.txt").read_text()
+    check("--resume continues in the run's folder from its saved folds, to the uninterrupted run's score",
+          rc == 0 and rc2 == 0 and "restored from checkpoint" in text and "attempt 2" in text
+          and score_in(out) is not None and score_in(out) == score_in(out2), out + out2 + text[-300:])
+    check("the run records its attempts", "attempts=2" in rs("show", rint)[1])
+
+    setting("max_concurrent_runs", 1)
+    rs1, _, _ = launch(esl, "--script", stdin=slow); until(lambda: done(rs1) == 1, 30)
+    rq, _, _ = launch(esl, "--script", stdin=median)
+    qsup = int((RUNS / rq / "supervisor.pid").read_text()); os.kill(qsup, signal.SIGKILL); until(lambda: not running(qsup), 10)
+    rc, st = rs("status")
+    check("status flags a queued run that nothing supervises", re.search(rf"(?m)^queued +{rq} .*reconcile", st) is not None, st)
+    rc, out = rs("reconcile")
+    check("reconcile gives a queued run a new supervisor", f"{rq} was queued with no supervisor" in out, out)
+    sup, pid = int((RUNS / rs1 / "supervisor.pid").read_text()), events("run_start", rs1)[0]["pid"]
+    os.kill(sup, signal.SIGKILL); os.killpg(pid, signal.SIGKILL)       # a crash: both go without a word
+    until(lambda: not running(sup) and not running(pid), 10)
+    rc, out = rs("reconcile")
+    check("reconcile marks a run whose processes are gone failed, and offers to resume it",
+          f"{rs1} was not running: marked failed" in out and f"run --resume {rs1}" in out, out)
+    rc, out = rs("wait", rq)
+    check("the new supervisor runs the queued run", rc == 0 and f"{rq} succeeded" in out, out)
+
+    (fb / "nvidia-smi").write_text('#!/bin/sh\ncat "$(dirname "$0")/gpu_free.txt"\n'); (fb / "nvidia-smi").chmod(0o755)
+    (fb / "gpu_free.txt").write_text("1000\n"); path = {"PATH": f"{fb}:{os.environ.get('PATH', '')}"}
+    setting("min_free_gpu_mb", 4000)
+    rg, rc, out = launch(esl, "--script", stdin=median, extra_env=path)
+    until(lambda: "GPU memory" in (RUNS / rg / "supervisor.txt").read_text(), 15)
+    rc, st = rs("status", extra_env=path)
+    check("the GPU guard holds a queued run while too little GPU memory is free",
+          re.search(rf"(?m)^queued +{rg} +waiting for GPU memory: 1000 MB free", st) is not None, st)
+    (fb / "gpu_free.txt").write_text("8000\n")
+    rc, out = rs("wait", rg, extra_env=path)
+    check("the guarded run starts once the memory is free", rc == 0 and f"{rg} succeeded" in out, out)
+    setting("min_free_gpu_mb", "null")
 
     # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
     rc, out = rs("worktree", "side")
