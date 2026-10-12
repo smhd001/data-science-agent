@@ -2,9 +2,9 @@
 
 The log is the record and `status` is the present. Start every session — and every time after the
 conversation is compacted — with `python tools/research.py status`; a new session or an agent taking over starts with
-`handoff`. Never write `research/log.jsonl`
-yourself. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take only IDs, numbers
-and choices.
+`handoff`. Never read or write `research/log.jsonl` yourself: when no command answers a question about the record,
+note it with `note --kind framework_issue`. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take
+only IDs, numbers and choices.
 
 ## Choosing what to try
 - Ideas are cheap: log several at once with `ideas`, one testable change per line, on the right axis (data, model,
@@ -13,6 +13,8 @@ and choices.
 - Draft before refining: run at least three different model configs (`model=…`) besides the baseline before the
   first promotion. Promotion enforces it.
 - Prefer the axis touched least recently.
+- A sweep over a setting is one question with several runs, not a question per value:
+  `run E-… --like R-… --sweep model.learning_rate=0.01,0.03,0.1` (repeat `--sweep` for every combination).
 - When `new E` reports a stall, run an outside review: `brief` prints the material (best recipe, recent verdicts,
   rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
   `ideas --origin review`, one citing a URL, arXiv id or DOI.
@@ -20,6 +22,9 @@ and choices.
 
 ## Judging results
 - Declare `--compare V-…` before running whenever a result could matter; exploratory runs can't promote.
+- `close` computes the comparison against `--compare` (the best run's change, per fold, every run of a sweep, and the
+  verdict the numbers suggest), prints and records it. The reason says why, not the numbers again; if your verdict
+  departs from what the numbers suggest, the reason says what decided it.
 - Read per-fold scores, not only the mean. A gain that isn't consistent across folds is `mixed`.
 - The validity check shows how each feature separates validation rows from test rows:
   1. separates under every holdout → the feature itself isn't comparable: drop or re-encode it;
@@ -103,10 +108,12 @@ next open question — keep going while time remains and the frontier has candid
 ## Commands
 | | |
 | --- | --- |
-| `status [--full]`, `show ID`, `recipe [V-…\|R-…]`, `handoff`, `search terms`, `report`, `brief` | read |
+| `status [--full]`, `show ID [--raw]`, `recipe [V-…\|R-…]`, `handoff`, `search terms`, `submissions [V-…] [--since 3h]`, `timeline [--since 2h] [--by AGENT]`, `report`, `brief` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
-| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-…` | run (stdin script) |
+| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x`, `final V-…`, `uploader-prompt` | contest |
 | `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |
+
+`-q` makes `ideas`, `new`, `run`, `close` and `worktree` print only the new ID(s), for scripts: `E=$(python tools/research.py new E Q-… -q)`.

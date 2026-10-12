@@ -376,6 +376,30 @@ def cmd_run(a):
         keys = {override_key(o) for o in overrides}
         overrides = [o for o in like.get("overrides") or [] if override_key(o) not in keys] + overrides
     sys.path.insert(0, str(ROOT / "src"))
+    combos = sweep_combos(a.sweep)
+    if a.base and a.sweep: fail("--sweep varies config overrides, and --base runs take none")
+    for extra in combos if len(combos) > 1 else []:   # check every combination before queueing any
+        keys = {override_key(o) for o in extra}
+        try: compose([o for o in overrides if override_key(o) not in keys] + extra)
+        except Exception as ex: fail(f"--sweep {' '.join(extra)}: {str(ex).splitlines()[0][:200]}")
+    rids = []
+    for extra in combos:              # one run per combination of swept values (just one without --sweep)
+        keys = {override_key(o) for o in extra}
+        rids.append(queue_run(derive(), e, a, [o for o in overrides if override_key(o) not in keys] + extra, script, like))
+    launched(rids, a)
+
+def sweep_combos(sweeps) -> list[list[str]]:
+    """--sweep key=a,b,c (repeatable): every combination, as lists of overrides; [[]] without --sweep."""
+    import itertools
+    axes = []
+    for sw in sweeps or []:
+        k, _, vals = sw.partition("=")
+        if not k or not vals or "," not in vals: fail(f"--sweep takes key=value1,value2,...; got {sw!r}")
+        axes.append([f"{k}={v.strip()}" for v in vals.split(",")])
+    return [list(c) for c in itertools.product(*axes)] if axes else [[]]
+
+def queue_run(st, e, a, overrides, script, like) -> str:
+    """Check, snapshot and record one run (run_queued); its supervisor is started by `launched`."""
     bases, base, bdir = [], None, None
     if a.base:                        # post-processing: transform (or combine) earlier runs' predictions
         for bid in [x for x in re.split(r"[,\s]+", a.base) if x]:
@@ -425,7 +449,7 @@ def cmd_run(a):
            protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, host=socket.gethostname(),
            model=model, timeout_min=a.timeout, **({"base": base["id"], "bases": [b["id"] for b in bases]} if base else {}),
            **({"like": like["id"]} if like else {}))
-    launched(rid, a)
+    return rid
 
 def override_key(o: str) -> str:
     """The config key an override sets: `+model.alpha=10` -> `model.alpha`."""
@@ -449,20 +473,26 @@ def resume(a, st):
         fail(f"the data changed since {rid} started: start a new run")
     for f in ("supervisor.pid", "stop.json"): (rdir / f).unlink(missing_ok=True)
     append("run_resumed", rid, **({"timeout_min": a.timeout} if a.timeout is not None else {}))
-    launched(rid, a)
+    launched([rid], a)
 
-def launched(rid, a):
-    """Start the run's supervisor, say where the run stands, and with --wait wait for it."""
-    st = derive(); r = st.runs[rid]; cap = project().get("max_concurrent_runs", 1)
-    ahead, running = queue_position(st, r)
-    spawn_supervisor(rid); ident(rid)
-    print(f"{rid} launched" + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})"
-                               if running + ahead >= cap else "")
-          + ". It runs in the background and outlives this command and this session.")
-    if a.wait: sys.exit(wait_for([rid], WAIT_MIN))
-    print(f"  wait for it:  python tools/research.py wait {rid}   (up to {WAIT_MIN} min; `wait --timeout 0` waits "
+def launched(rids, a):
+    """Start the runs' supervisors, say where each stands, and with --wait wait for them."""
+    st = derive(); cap = project().get("max_concurrent_runs", 1)
+    pos = {rid: queue_position(st, st.runs[rid]) for rid in rids}       # before any supervisor starts one
+    for rid in rids: spawn_supervisor(rid); ident(rid)
+    for rid in rids:
+        (ahead, running), r = pos[rid], st.runs[rid]
+        label = " ".join(o for o in r.get("overrides") or [] if len(rids) > 1 and o in sweep_values(a))
+        print(f"{rid} launched" + (f" ({label})" if label else "")
+              + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})" if running + ahead >= cap else ""))
+    print(("They run" if len(rids) > 1 else "It runs") + " in the background and outlive this command and this session.")
+    if a.wait: sys.exit(wait_for(rids, WAIT_MIN))
+    print(f"  wait:  python tools/research.py wait {' '.join(rids)}   (up to {WAIT_MIN} min; `wait --timeout 0` waits "
           "to the end: start that as a background command)")
-    print(f"  log:          artifacts/runs/{rid}/log.txt")
+    print(f"  log:   artifacts/runs/{rids[0]}/log.txt" + (" (and the others')" if len(rids) > 1 else ""))
+
+def sweep_values(a) -> set:
+    return {o for combo in sweep_combos(getattr(a, "sweep", None)) for o in combo}
 
 
 # --------------------------------------------------------------------- runs in the background
@@ -762,6 +792,50 @@ def finish(rid, rdir, L, rc, end, t0):
 
 
 # --------------------------------------------------------------------- closing and promoting
+def comparison(st, e, runs, p):
+    """An experiment's runs against its declared comparison, under that solution's protocol: the best run's change,
+    its folds, every run's change, and the verdict the numbers suggest. None for an exploratory experiment."""
+    c = st.solutions.get(e.get("compare"))
+    if not c: return None
+    try: d = protocol(c["protocol"])["direction"]
+    except OSError: d = "minimize"
+    noise = p.get("local_noise") or 0
+    out = {"vs": c["id"], "protocol": c["protocol"], "direction": d, "base": c.get("score"), "noise": noise}
+    same = [r for r in runs if r["protocol_hash"] == c["protocol_hash"] and r.get("score") is not None]
+    if not same or c.get("score") is None:
+        return {**out, "suggests": None, "note": f"no run of {e['id']} scored under {c['protocol']}, as {c['id']} was"}
+    gain = lambda x, y: (y - x) if d == "minimize" else (x - y)          # > 0: x is better than y
+    best = same[0]
+    for r in same[1:]:
+        if better(d, r["score"], best["score"]): best = r
+    pf = lambda r: {str(k): v for k, v in ((r.get("metrics") or {}).get("per_fold") or {}).items()}
+    bf, cf = pf(best), pf(st.runs.get(c["run"]) or {})
+    fg = [gain(bf[k], cf[k]) for k in bf if bf[k] is not None and cf.get(k) is not None]
+    folds = {"better": sum(g > noise for g in fg), "worse": sum(g < -noise for g in fg), "tied": sum(abs(g) <= noise for g in fg)}
+    g = gain(best["score"], c["score"])
+    sug = (None if best.get("public_only") else "supported" if g > noise and not folds["worse"]
+           else "unsupported" if g <= noise and not folds["better"] else "mixed")
+    return {**out, "run": best["id"], "score": best["score"], "delta": best["score"] - c["score"], "folds": folds,
+            "public_only": bool(best.get("public_only")), "suggests": sug,
+            "runs": {r["id"]: r["score"] - c["score"] for r in same}}
+
+def comparison_line(cmp) -> str:
+    if cmp.get("note"): return f"vs {cmp['vs']}: {cmp['note']}"
+    g = -cmp["delta"] if cmp["direction"] == "minimize" else cmp["delta"]; f = cmp["folds"]
+    word = "better" if g > cmp["noise"] else "worse" if g < -cmp["noise"] else "a tie"
+    return (f"vs {cmp['vs']} under {cmp['protocol']} ({'lower' if cmp['direction'] == 'minimize' else 'higher'} is better): "
+            f"{cmp['run']} {cmp['score']:.5f} vs {cmp['base']:.5f}, {cmp['delta']:+.5f}: {word} "
+            + (f"beyond" if word != "a tie" else "within") + f" local_noise {cmp['noise']}"
+            + (f"; folds {f['better']} better, {f['worse']} worse, {f['tied']} tied" if sum(f.values()) else "")
+            + ("; validation predictions unchanged (public-only): public decides" if cmp.get("public_only") else ""))
+
+def cmp_short(cmp) -> str:
+    """A verdict's comparison in a few characters, for lists of verdicts."""
+    if not cmp or cmp.get("note"): return ""
+    f = cmp["folds"]
+    return (f"  [{cmp['delta']:+.5f} vs {cmp['vs']}" + (f", folds {f['better']}+/{f['worse']}-" if sum(f.values()) else "")
+            + (", public-only" if cmp.get("public_only") else "") + "]")
+
 def cmd_close(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
@@ -770,9 +844,21 @@ def cmd_close(a):
     if live: fail(f"{', '.join(live)} still queued or running: `wait` for them, or `stop` them, before closing")
     reason = stdin_text(CAP_SHORT, "a reason for the verdict")
     runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
-    append("verdict", None, q=e["q"], value=a.verdict, evidence=[r["id"] for r in runs], reason=reason, e=e["id"])
+    cmp = comparison(st, e, runs, project())          # the numbers are the CLI's; the reason is the agent's judgment
+    append("verdict", None, q=e["q"], value=a.verdict, evidence=[r["id"] for r in runs], reason=reason, e=e["id"],
+           **({"comparison": cmp} if cmp else {}))
     append("close", e["id"])
     print(f"{e['id']} closed; {e['q']} -> {a.verdict}")
+    if cmp:
+        print("  " + comparison_line(cmp))
+        if len(cmp.get("runs") or {}) > 1:
+            common = set.intersection(*(set(st.runs[r].get("overrides") or []) for r in cmp["runs"]))
+            for rid, dlt in sorted(cmp["runs"].items(), key=lambda x: x[1] if cmp["direction"] == "minimize" else -x[1]):
+                diff = " ".join(o for o in st.runs[rid].get("overrides") or [] if o not in common)
+                print(f"    {rid}  {st.runs[rid]['score']:.5f} ({dlt:+.5f})  {diff}")
+        if cmp.get("suggests") and {a.verdict, cmp["suggests"]} == {"supported", "unsupported"}:
+            print(f"  warning: the numbers suggest {cmp['suggests']}; the verdict stays {a.verdict}. If other evidence "
+                  "decides (public scores, another protocol), say so in the reason.")
     axis = st.questions[e["q"]]["axis"]
     if runs and all(r.get("base") for r in runs) and axis != "postprocess":
         qev = next(x["id"] for x in st.events if x["type"] == "question" and x["ref"] == e["q"])
@@ -796,7 +882,7 @@ def cmd_close(a):
                external=a.external, pretrained=a.pretrained)
         print(f"  minted {vid} (score {best_run.get('score')})"); ident(vid)
     st = derive(); left = remaining(st)
-    if left is not None: print(f"  assignment: {left:.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment(agent())['kind']})")
+    if left is not None: print(f"  assignment: {abs(left):.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment(agent())['kind']})")
     nxt = next_candidate(st)
     if nxt: print(f"  next open: {nxt}")
 
@@ -1106,9 +1192,8 @@ def cmd_status(a):
     print(f"stagnation  {len(streak)}/{k} comparisons since the last promotion or review"
           + ("  -> stalled: run `brief` and an outside review (see `new E`)" if began else ""))
     if st.submissions: print(f"agreement   {agreement_line(st)}")
-    if c.get("submission_quota"):
-        used = len(st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False)))
-        print(f"quota       {c['submission_quota'] - used}/{c['submission_quota']} left in {c.get('quota_window_hours', 24)}h window")
+    ql = quota_line(st, c)
+    if ql: print(f"quota       {ql}")
     if c.get("deadline") and c.get("started_at"):
         s0, d0 = parse_t(c["started_at"]), parse_t(c["deadline"])
         if now() >= s0 + 0.9 * (d0 - s0) and not st.finals: print("final       90% of contest time elapsed: nominate with `final V-...`")
@@ -1136,27 +1221,194 @@ def cmd_status(a):
     if a.full:
         for q in st.questions.values(): print("  " + fmt_q(st, q))
 
+def when(t) -> str:
+    return (t or "-")[5:16].replace("T", " ")
+
+def since_t(s):
+    """--since: 90m / 3h / 2d ago, HH:MM (UTC, today) or an ISO time."""
+    if not s: return None
+    m = re.fullmatch(r"(\d+)([mhd])", s)
+    if m: return iso(now() - timedelta(minutes=int(m[1]) * {"m": 1, "h": 60, "d": 1440}[m[2]]))
+    if re.fullmatch(r"\d\d:\d\d", s): return iso(now())[:11] + s + ":00Z"
+    try: return iso(parse_t(s))
+    except ValueError: fail("--since takes 90m / 3h / 2d, HH:MM (UTC, today) or an ISO time")
+
+def sub_status(s) -> str:
+    if s.get("withdrawn"): return "withdrawn"
+    if s.get("failed"): return "failed" + (f": {s['failed']}" if isinstance(s["failed"], str) else "")
+    if s.get("public") is not None: return f"scored {s['public']}"
+    if s.get("uploaded_at"): return "uploaded, no score yet"
+    if s.get("not_before") and s["not_before"] > iso(now()): return f"scheduled {when(s['not_before'])}"
+    return "waiting for the uploader" if s.get("via") == "queue" else "recorded"
+
+def quota_line(st, c):
+    q = c.get("submission_quota")
+    if not q: return None
+    win = c.get("quota_window_hours", 24); used = st.quota_used(win, c.get("failed_submissions_count", False))
+    out = f"{max(0, q - len(used))}/{q} left in {win}h window"
+    if len(used) >= q:
+        slot = next_slot([parse_t(rlog.upload_t(s)) for s in used], q, timedelta(hours=win), now())
+        out += f"; next free slot {when(iso(slot))} UTC"
+    return out
+
+def run_line(st, r, ref=None) -> str:
+    """A run in one line; with ref (a solution), its change against it under the same protocol."""
+    sc = f"{r['score']:.5f}" if r.get("score") is not None else r["status"]
+    if ref and r.get("score") is not None and ref.get("score") is not None and r["protocol_hash"] == ref["protocol_hash"]:
+        sc += f" ({r['score'] - ref['score']:+.5f})"
+    elif ref and r.get("score") is not None: sc += f" (under {r['protocol']}, not comparable)"
+    return (f"{r['id']}  {sc}" + ("  public-only" if r.get("public_only") else "") + f"  {r['command'][:80]}"
+            + (f"  inputs {', '.join(r.get('bases') or [r['base']])}" if r.get("base") else ""))
+
+def show_q(st, q):
+    print(f"{q['id']} [{q['axis']}] {q['text']}")
+    print(f"  {q.get('origin', 'agent')} idea by {q.get('by') or '?'}, {when(q['t'])}" + (f"; source {q['source']}" if q.get("source") else "")
+          + (f"; severity {q['severity']}" if q.get("severity") else ""))
+    for e in [e for e in st.experiments.values() if e["q"] == q["id"]]:
+        c = st.solutions.get(e.get("compare"))
+        print(f"  {e['id']} " + (f"vs {c['id']}" if c else "(exploratory)") + (f", closed {when(e['closed'])}" if e["closed"] else ", open"))
+        for rid in e["runs"]: print("    " + run_line(st, st.runs[rid], c))
+        for v in [v for v in st.solutions.values() if v["e"] == e["id"]]:
+            pub = public_of(st, v["id"]); print(f"    minted {v['id']}" + (f", public {pub}" if pub is not None else "") + ("  (best)" if v["id"] == st.best() else ""))
+    for v in st.verdicts(q["id"]): print(f"  {when(v['t'])} {v['value']:11s} {v.get('reason', '')[:200]}{cmp_short(v.get('comparison'))}")
+    best = st.best(); v = st.latest_verdict(q["id"])
+    if v and best and v.get("e"):
+        vs = st.solutions[best]; runs = [st.runs[r] for r in v.get("evidence", []) if r in st.runs]
+        if runs and runs[0]["protocol_hash"] != vs["protocol_hash"]: print("  scope: latest verdict used a different protocol than the current best")
+        base = st.experiments[v["e"]].get("compare")
+        if base and base != best: print(f"  scope: latest verdict compared against {base}; current best is {best}")
+
+def show_e(st, e):
+    q = st.questions.get(e["q"]) or {}; c = st.solutions.get(e.get("compare"))
+    print(f"{e['id']}  {e['q']} [{q.get('axis', '?')}] {q.get('text', '')[:110]}")
+    pc = public_of(st, c["id"]) if c else None
+    print("  " + (f"vs {c['id']}: local {c['score']:.5f} under {c['protocol']}" + (f", public {pc}" if pc is not None else "") if c and c.get("score") is not None
+                  else f"vs {c['id']}" if c else "exploratory (no declared comparison)")
+          + (f"; closed {when(e['closed'])}" if e["closed"] else "; open") + (f"; by {e['by']}" if e.get("by") else ""))
+    for rid in e["runs"]:
+        r = st.runs[rid]; print("  " + run_line(st, r, c))
+        if r["status"] in LIVE: print(f"    {r['status']}: {live_line(r)}")
+    for v in [v for v in st.verdicts(e["q"]) if v.get("e") == e["id"]]:
+        print(f"  verdict {v['value']}: {v.get('reason', '')}")
+        if v.get("comparison"): print("    " + comparison_line(v["comparison"]))
+    for v in [v for v in st.solutions.values() if v["e"] == e["id"]]: print(f"  minted {v['id']}")
+
+def show_r(st, r):
+    print(f"{r['id']}  {r['status']}" + (f"  score {r['score']:.5f}" if r.get("score") is not None else "") + f"  under {r['protocol']}"
+          + f"  in {r['e']}" + (f"  by {r['by']}" if r.get("by") else ""))
+    print(f"  {r['command']}" + (f"   (commit {(r.get('code') or {}).get('commit')})" if r.get("code") else ""))
+    m = r.get("metrics") or {}
+    if m.get("per_fold"): print("  folds: " + ", ".join(f"{k}: {v:.5f}" for k, v in m["per_fold"].items() if v is not None))
+    if (m.get("drift") or {}).get("notable"): print("  drift: " + ", ".join(f"{k} {v}" for k, v in m["drift"].items() if k != "notable"))
+    res = r.get("resources") or {}
+    if res: print(f"  took {res.get('seconds')} s, {res.get('max_rss_mb')} MB" + (f", attempt {r['attempts']}" if (r.get("attempts") or 1) > 1 else ""))
+    if r.get("error"): print(f"  error: {r['error']}")
+    if r.get("base"): print(f"  inputs: {', '.join(r.get('bases') or [r['base']])}")
+    if r.get("like"): print(f"  variant of {r['like']}")
+    for label, xs in (("variants", [x["id"] for x in st.runs.values() if x.get("like") == r["id"]]),
+                      ("input to", [x["id"] for x in st.runs.values() if r["id"] in (x.get("bases") or [x.get("base")])]),
+                      ("solutions", [v["id"] for v in st.solutions.values() if v["run"] == r["id"]])):
+        if xs: print(f"  {label}: {', '.join(xs)}")
+    if r["status"] in LIVE: print(f"  {r['status']}: {live_line(r, log=True)}")
+
+def show_v(st, v):
+    pub = public_of(st, v["id"]); q = st.questions.get((st.experiments.get(v["e"]) or {}).get("q")) or {}
+    print(f"{v['id']}  local {'-' if v.get('score') is None else format(v['score'], '.5f')} under {v['protocol']}"
+          + (f"  public {pub}" if pub is not None else "") + ("  best" if v["id"] == st.best() else "") + ("  SUSPECT" if st.suspect(v["id"]) else ""))
+    print(f"  from {v['e']}: {q.get('id')} [{q.get('axis', '?')}] {q.get('text', '')[:100]}")
+    print(f"  run {v['run']}" + (f"; parent {', '.join(v['parents'])}" if v.get("parents") else "; no parent")
+          + f"; commit {(v.get('code') or {}).get('commit')}" + ("; external data" if v.get("external") else ""))
+    for s in v["submissions"]:
+        print(f"  submitted {when(s['t'])}: {sub_status(s)}" + (f" (uploaded {when(s['uploaded_at'])})" if s.get("uploaded_at") else "")
+              + f", {s.get('via', 'manual')}, {s.get('assignment') or 'no assignment'}")
+    for p in [p for p in st.promotions if p["v"] == v["id"]]:
+        print(f"  promoted {when(p['t'])}" + (f" on {p['evidence']} evidence" if p.get("evidence") else "") + ("  (retracted)" if p.get("retracted") else ""))
+    if v["id"] in (st.finals or []): print("  nominated as final")
+    print(f"  how it's built: recipe {v['id']}")
+
+def show_a(st, x):
+    left = (parse_t(x["until"]) - now()).total_seconds() / 60 if x.get("until") else None
+    used = [s for s in st.submissions if s.get("assignment") == x["id"] and not s.get("withdrawn") and not s.get("failed")]
+    print(f"{x['id']}  by {x.get('by') or '?'}: {x.get('kind')} budget, "
+          + ("no time limit" if left is None else f"until {when(x['until'])} ({abs(left):.0f} min {'left' if left >= 0 else 'over'})")
+          + f", {x.get('submissions', 0)} submission(s) allowed, {len(used)} used")
+    print(f"  {x.get('instruction', '')}")
+
 def cmd_show(a):
     st = derive(); i = a.id
     ent = (st.questions.get(i) or st.experiments.get(i) or st.runs.get(i) or st.solutions.get(i) or st.assignments.get(i))
     if not ent: fail(f"unknown id {i}")
-    skip = {"env", "verdicts", "type", "ref", "artifacts", "metrics", "features"}
-    print("  ".join(f"{k}={v}" for k, v in ent.items() if k not in skip and not k.startswith("_") and v not in (None, [], {}, ""))[:900])
-    if i in st.runs and ent["status"] in LIVE: print(f"  {ent['status']}: {live_line(ent, log=True)}")
-    if i in st.questions:
-        for v in st.verdicts(i): print(f"  {v['t'][:16]} {v['value']:11s} {v.get('reason', '')[:110]}")
-        best = st.best()
-        v = st.latest_verdict(i)
-        if v and best and v.get("e"):
-            vs = st.solutions[best]; runs = [st.runs[r] for r in v.get("evidence", []) if r in st.runs]
-            if runs and runs[0]["protocol_hash"] != vs["protocol_hash"]: print("  scope: latest verdict used a different protocol than the current best")
-            base = st.experiments[v["e"]].get("compare")
-            if base and base != best: print(f"  scope: latest verdict compared against {base}; current best is {best}")
+    if a.raw:                         # the stored fields, for questions about what the log holds
+        print("\n".join(f"{k}: {json.dumps(v, default=str)[:600]}" for k, v in ent.items() if not k.startswith("_"))); return
+    {"Q": show_q, "E": show_e, "R": show_r, "V": show_v, "A": show_a}[i.split("-")[0]](st, ent)
+
+def cmd_submissions(a):
+    st = derive(); c = project().get("contest", {}); t0 = since_t(a.since)
+    subs = [s for s in st.submissions if (not a.solutions or s["v"] in a.solutions) and (not t0 or s["t"] >= t0)]
+    if not subs: print("no submissions" + (" match" if a.solutions or t0 else " yet"))
+    else: print(f"{'recorded':12s} {'solution':9s} {'local':>9s} {'public':>9s}  {'status':28s} assignment  via")
+    for s in subs[-a.last:]:
+        v = st.solutions.get(s["v"]) or {}
+        print(f"{when(s['t']):12s} {s['v']:9s} " + (f"{v['score']:9.5f}" if v.get("score") is not None else f"{'-':>9s}")
+              + f" {str(s['public']) if s.get('public') is not None else '-':>9s}  {sub_status(s)[:28]:28s} {s.get('assignment') or '-':11s} {s.get('via', 'manual')}")
+    ql = quota_line(st, c)
+    if ql: print(f"quota: {ql}")
+
+def event_line(st, e) -> str:
+    t, ref = e["type"], e.get("ref")
+    q = lambda qid: (st.questions.get(qid) or {}).get("text", "")[:70]
+    return {
+        "assign": lambda: f"assignment {ref}: {e.get('instruction', '')[:100]}",
+        "question": lambda: f"idea {ref} [{e.get('axis')}] {e.get('text', '')[:90]}",
+        "experiment": lambda: f"experiment {ref} on {e.get('q')}" + (f" vs {e['compare']}" if e.get("compare") else "") + f": {q(e.get('q'))}",
+        "run_queued": lambda: f"run {ref} queued in {e.get('e')}: {e.get('command', '')[:80]}",
+        "run_start": lambda: f"run {ref} started",
+        "run_resumed": lambda: f"run {ref} resumed",
+        "run_end": lambda: f"run {ref} {e.get('status')}" + (f" {e['score']:.5f}" if e.get("score") is not None else f": {e.get('error') or ''}"[:80]),
+        "verdict": lambda: f"verdict {e.get('q')} {e.get('value')}: {e.get('reason', '')[:90]}{cmp_short(e.get('comparison'))}",
+        "close": lambda: f"closed {ref}",
+        "solution": lambda: f"solution {ref} from {e.get('e')}, local {e.get('score')}",
+        "promote": lambda: f"promoted {e.get('v')}" + (f" on {e['evidence']} evidence" if e.get("evidence") else ""),
+        "submit": lambda: f"submitted {e.get('v')} via {e.get('via', 'manual')}",
+        "score": lambda: f"public score {e.get('v')} {e.get('public')}",
+        "upload": lambda: f"upload {e.get('v')} {e.get('status')}",
+        "withdraw": lambda: f"withdrew {e.get('v')}",
+        "note": lambda: f"note [{e.get('kind')}] {e.get('text', '')[:100]}",
+        "validity": lambda: f"validity check {e.get('protocol')}: {len(e.get('findings') or [])} finding(s)",
+        "final": lambda: f"final {', '.join(e.get('vs') or [])}",
+        "selftest": lambda: "selftest passed",
+        "amend": lambda: f"amended {e.get('target')}" + (" (retracted)" if e.get("retract") else f": {e.get('set')}"),
+        "invalidate": lambda: f"invalidated {ref}",
+    }.get(t, lambda: f"{t} {ref or ''}")()
+
+def cmd_timeline(a):
+    st = derive(); t0 = since_t(a.since)
+    evs = [e for e in st.events if (not t0 or e["t"] >= t0) and (not a.by or (e.get("by") or "").startswith(a.by))]
+    for e in evs[-a.last:] if not t0 else evs: print(f"{when(e['t'])} {e.get('by') or '?':14s} {event_line(st, e)}")
+    if not evs: print("no events" + (" since then" if t0 else ""))
 
 def cmd_search(a):
-    st = derive()
-    for q in related(st, " ".join(a.terms), n=10):
-        if not a.axis or q["axis"] == a.axis: print(fmt_q(st, q))
+    """Questions (text, source, verdict reasons) first, then runs, notes and assignments, ranked by the terms they share."""
+    st = derive(); text = " ".join(a.terms); want = tokens(text); low = [t.lower() for t in a.terms]
+    score = lambda hay: len(want & tokens(hay)) + sum(t in (hay or "").lower() for t in low)
+    qs = sorted(((score(q["text"] + " " + (q.get("source") or "") + " " + " ".join(v.get("reason", "") for v in q["verdicts"])), q["t"], q)
+                 for q in st.questions.values() if not a.axis or q["axis"] == a.axis), key=lambda x: (x[0], x[1]), reverse=True)
+    qs = [q for s, _, q in qs if s][:10]
+    for q in qs: print(fmt_q(st, q))
+    if a.axis: return
+    other = [(score(r.get("command", "") + " " + " ".join(r.get("overrides") or []) + " " + (r.get("error") or "")), r["t"],
+              f"{r['id']} run {r['score']:.5f}" if r.get("score") is not None else f"{r['id']} run {r['status']}", r.get("command", ""))
+             for r in st.runs.values()]
+    other += [(score(n["text"]), n["t"], f"note [{n['kind']}] {when(n['t'])}", n["text"]) for n in st.notes]
+    other += [(score(x.get("instruction")), x["t"], f"{x['id']} assignment", x.get("instruction", "")) for x in st.assignments.values()]
+    hits = sorted((o for o in other if o[0]), key=lambda o: (o[0], o[1]), reverse=True)[:10]
+    if hits and qs: print()
+    def snippet(body):                # the text around the first match, when it lies past the start
+        at = min([i for i in (body.lower().find(t) for t in low) if i >= 0] or [0])
+        return body[:110] if at < 70 else "..." + body[at - 40: at + 70]
+    for _, _, head, body in hits: print(f"{head}: {snippet(body)}")
+    if not qs and not hits: print("nothing matches")
+
 
 # --------------------------------------------------------------------- recipes, briefs and handoffs
 def flat(d, pre=""):
@@ -1276,7 +1528,7 @@ def sec_search(st, p):
 def sec_verdicts(st, n=15):
     out = ["## Recent verdicts (newest last)"]
     for v in [e for e in st.events if e["type"] == "verdict" and e["q"] in st.questions][-n:]:
-        q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}")
+        q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}{cmp_short(v.get('comparison'))}")
     return out + [""]
 
 def sec_findings(st):
@@ -1331,10 +1583,8 @@ def cmd_handoff(a):
                    + (f" vs {e['compare']}" if e.get("compare") else " (exploratory)") + f"; {runs}" + (f" ({e['by']})" if e.get("by") else ""))
     out += ["nothing running or open"] if len(out) and out[-1] == "## In flight" else []
     out += ["", "## Contest"]
-    if c.get("submission_quota"):
-        used = len(st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False)))
-        out.append(f"quota {c['submission_quota'] - used}/{c['submission_quota']} left in the {c.get('quota_window_hours', 24)}h window; "
-                   f"uploads via {(c.get('upload') or {}).get('via', 'manual')}")
+    ql = quota_line(st, c)
+    if ql: out.append(f"quota {ql}; uploads via {(c.get('upload') or {}).get('via', 'manual')}")
     if c.get("deadline"): out.append(f"deadline {c['deadline']}")
     if st.submissions: out.append(f"agreement: {agreement_line(st)}")
     for s in st.submissions[-6:]:
@@ -1447,6 +1697,7 @@ def main():
     x = sp.add_parser("run"); x.add_argument("experiment", nargs="?"); x.add_argument("--script", action="store_true")
     x.add_argument("--base", metavar="R-ID[,R-ID...]", help="post-process (or combine) these runs' predictions (with --script; the CLI scores the result)")
     x.add_argument("--like", metavar="R-ID", help="a variant of this run: its command, script and inputs, with your overrides on top")
+    x.add_argument("--sweep", action="append", metavar="KEY=V1,V2,...", help="one run per value (every combination over several --sweep)")
     x.add_argument("--resume", metavar="R-ID", help="start a failed, stopped or timed-out run again in its folder (RESEARCH_RESUME=1)")
     x.add_argument("--timeout", type=float, metavar="MIN", help="stop the run if it runs longer than MIN minutes")
     x.add_argument("--wait", action="store_true", help=f"then wait for it, as `wait` does (up to {WAIT_MIN} min)")
@@ -1474,7 +1725,13 @@ def main():
     x = sp.add_parser("invalidate"); x.add_argument("ref")
     sp.add_parser("manifest")
     x = sp.add_parser("status"); x.add_argument("--full", action="store_true")
-    x = sp.add_parser("show"); x.add_argument("id")
+    x = sp.add_parser("show"); x.add_argument("id"); x.add_argument("--raw", action="store_true", help="the stored fields")
+    x = sp.add_parser("submissions", help="submissions with local and public scores and their status")
+    x.add_argument("solutions", nargs="*"); x.add_argument("--since", metavar="WHEN", help="90m / 3h / 2d, HH:MM (UTC) or ISO")
+    x.add_argument("--last", type=int, default=30)
+    x = sp.add_parser("timeline", help="recent events, one line each")
+    x.add_argument("--since", metavar="WHEN", help="90m / 3h / 2d, HH:MM (UTC) or ISO"); x.add_argument("--last", type=int, default=30)
+    x.add_argument("--by", metavar="AGENT", help="only this agent's events (a prefix, e.g. main/)")
     x = sp.add_parser("search"); x.add_argument("terms", nargs="+"); x.add_argument("--axis", choices=AXES)
     sp.add_parser("report"); sp.add_parser("brief"); sp.add_parser("reconcile"); sp.add_parser("selftest")
     x = sp.add_parser("recipe", help="how a solution (default: the best) or run is built, and what each change added")

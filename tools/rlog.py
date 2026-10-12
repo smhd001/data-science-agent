@@ -17,7 +17,7 @@ AXES = ["data", "model", "target/loss", "tuning", "ensemble", "postprocess", "va
 REVIEW_IDEAS = 4                                      # ideas an outside review must log to lift a stall
 CITATION = re.compile(r"https?://\S+|arxiv(?:\.org/abs/|:\s?)\d{4}\.\d{4,5}|\b10\.\d{4,9}/\S+", re.I)
 VERDICTS = ["supported", "unsupported", "mixed", "skip"]
-PROTECTED = {"metrics", "score"}                      # amend can never change these
+PROTECTED = {"metrics", "score", "comparison"}        # amend can never change these (the CLI computed them)
 
 
 def now() -> datetime:

@@ -120,6 +120,10 @@ def main():
         return p.returncode, p.stdout + p.stderr
     def git(*args): subprocess.run(["git", *args], cwd=repo, capture_output=True)
     def ids(out, prefix): return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
+    def minted(out): return (re.findall(r"minted (V-[2-9A-Z]{6})", out) or [None])[0]   # close also names the compared one
+    def field(i, key):                       # one stored field of an entity, from `show --raw`
+        for l in rs("show", i, "--raw")[1].splitlines():
+            if l.startswith(key + ": "): return json.loads(l[len(key) + 2:])
     pm = repo / "research" / "project.md"
     def setting(key, value):                 # change one research/project.md setting in this copy
         pm.write_text(re.sub(rf"(?m)^(\s*{key}:).*$", rf"\g<1> {value}", pm.read_text()))
@@ -203,7 +207,7 @@ def main():
     rc, st = rs("status"); check("restored tools/ matches the passing selftest again", "selftest" not in st, st)
 
     rc, out = rs("close", e0, "--verdict", "supported", "--changed", stdin="Baseline established.")
-    v0 = ids(out, "V")[0]; check("closing mints a solution", bool(v0), out)
+    v0 = minted(out); check("closing mints a solution", bool(v0), out)
     rc, out = rs("promote", v0, stdin="Root baseline.")
     check("root baseline promotes", rc == 0, out)
 
@@ -212,7 +216,7 @@ def main():
         rc, out = rs("new", "E", qid, *(["--compare", compare] if compare else []), stdin="")
         eid = ids(out, "E")[0]; rc2, out2 = rs("run", eid, "--", *overrides)
         rc3, out3 = rs("close", eid, "--verdict", verdict, *(["--changed"] if changed else []), stdin=f"{verdict} in selftest")
-        vs = ids(out3, "V"); return eid, (vs[0] if vs else None), out + out2 + out3
+        return eid, minted(out3), out + out2 + out3
     _, vl, out = experiment(ql, ["model=linear"], "supported")
     rc, out = rs("promote", vl, stdin="Linear beats constant.")
     check("promotion refused before 3 model drafts", rc != 0 and "draft" in out, out)
@@ -256,7 +260,7 @@ def main():
     # --- a win on another axis revives the approach-level loser (kNN), not tuning
     rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
     rc, out = rs("close", etr, "--verdict", "supported", "--changed", stdin="Absolute error handles the shifted scale better.")
-    vt = ids(out, "V")[0]
+    vt = minted(out)
     setting("local_noise", 10)
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
     check("a local gain within local_noise does not promote", rc != 0 and "local tie" in out, out)
@@ -285,7 +289,7 @@ def main():
     def new_ids(out): return [l.split()[0] for l in out.splitlines() if re.match(r"[QE]-[2-9A-Z]{6}\b", l)]
     def score_in(out): m = re.search(r"score[ =](\d+\.\d+)", out); return float(m.group(1)) if m else None
     rs("new", "A", "--until", "+60m", "--submissions", "2", stdin="Self-test: try post-processing ideas.")
-    base_run = re.search(r"run=(R-[2-9A-Z]{6})", rs("show", best)[1]).group(1)
+    base_run = field(best, "run")
     qp1, qp2 = new_ids(rs("ideas", stdin="target/loss | Scale test predictions down by 10%\n"
                                          "target/loss | Replace validation predictions with a constant\n")[1])
     ep1, ep2 = new_ids(rs("new", "E", qp1, "--compare", best)[1])[0], new_ids(rs("new", "E", qp2, "--compare", best)[1])[0]
@@ -298,17 +302,17 @@ def main():
         """)
     rc, out = rs("run", ep1, "--base", base_run, "--script", stdin=scale_test)
     check("--base run with untouched OOF is public-only, at the base's score",
-          rc == 0 and "public-only" in out and score_in(out) == round(score_in(rs("show", best)[1]), 5), out)
+          rc == 0 and "public-only" in out and score_in(out) == round(field(best, "score"), 5), out)
     rc, out = rs("run", ep2, "--base", base_run, "--script", stdin=scale_test.replace("*= 0.9", "*= 0.8") + textwrap.dedent("""\
         f = pd.read_csv(f"{b}/oof.csv"); f["pred"] = 1.0; f.to_csv(f"{o}/oof.csv", index=False)
         """))
     check("--base run that changes OOF gets a new score from the CLI",
-          rc == 0 and "public-only" not in out and score_in(out) not in (None, round(score_in(rs("show", best)[1]), 5)), out)
+          rc == 0 and "public-only" not in out and score_in(out) not in (None, round(field(best, "score"), 5)), out)
 
     # --- promotion_judge decides which evidence promotes: local | public_when_scored | both
-    out = rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1]; vp = ids(out, "V")[0]
+    out = rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1]; vp = minted(out)
     check("close suggests `postprocess` for an experiment that only post-processed", "axis=postprocess" in out, out)
-    vq = ids(rs("close", ep2, "--verdict", "unsupported", "--changed", stdin="Local got worse.")[1], "V")[0]
+    vq = minted(rs("close", ep2, "--verdict", "unsupported", "--changed", stdin="Local got worse.")[1])
     rs("submit", vp); rs("score", vp, "--public", "61.0")            # best scored 62.5; lower is better
     rs("submit", vq); rs("score", vq, "--public", "61.5")
     rc, st = rs("status")
@@ -334,9 +338,8 @@ def main():
     qm = new_ids(rs("ideas", stdin="model | Boosted trees under two protocols\n")[1])[0]
     em = new_ids(rs("new", "E", qm)[1])[0]
     r002 = (ids(rs("run", em, "--", "model=hgb", "protocol=proto-002")[1], "R") or ["R-NONEXX"])[0]; rs("run", em, "--", "model=hgb")
-    vm = ids(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1], "V")[0]
-    out = rs("show", vm)[1]
-    check("close mints from the primary protocol's run, not the lowest score across protocols", "protocol=proto-001" in out, out)
+    vm = minted(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1])
+    check("close mints from the primary protocol's run, not the lowest score across protocols", field(vm, "protocol") == "proto-001")
 
     # --- the recipe: how the best is built and what each accepted change added, derived from the log
     rc, out = rs("recipe")
@@ -345,15 +348,15 @@ def main():
     chg = out.split("changes, each against the one above")[-1].strip().splitlines()
     check("recipe lists the accepted changes from the baseline, with local and public differences",
           [l.split()[0] for l in chg] == [v0, vh, vt, vp] and "public 61.0 (-1.5)" in chg[-1], out)
-    hrun = re.search(r"run=(R-[2-9A-Z]{6})", rs("show", vh)[1]).group(1)
+    hrun = field(vh, "run")
     qv, qb = new_ids(rs("ideas", stdin="model | Seed noise of the boosted trees\nensemble | Average the boosted trees and the best\n")[1])
     ev = new_ids(rs("new", "E", qv)[1])[0]
     rc, out = rs("run", ev, "--like", hrun, "--", "seed=1"); rv = (ids(out, "R") or ["R-NONEXX"])[0]
-    sv = rs("show", rv)[1]
+    sv = field(rv, "overrides") or []
     check("run --like repeats a run's overrides with yours on top and records the variant",
-          rc == 0 and "'model=hgb'" in sv and "'seed=1'" in sv and f"like={hrun}" in sv, out + sv)
-    rc, out = rs("run", ev, "--like", hrun, "--", "model=knn"); sk = rs("show", (ids(out, "R") or ["R-NONEXX"])[0])[1]
-    check("an override in --like replaces the original's value for the same key", "'model=knn'" in sk and "'model=hgb'" not in sk, sk)
+          rc == 0 and "model=hgb" in sv and "seed=1" in sv and field(rv, "like") == hrun, out + str(sv))
+    rc, out = rs("run", ev, "--like", hrun, "--", "model=knn"); sk = field((ids(out, "R") or ["R-NONEXX"])[0], "overrides") or []
+    check("an override in --like replaces the original's value for the same key", "model=knn" in sk and "model=hgb" not in sk, str(sk))
     rc, out = rs("recipe", hrun)
     check("recipe of a run lists its variants with their scores", f"variants of {hrun}" in out and re.search(rf"{rv}  seed=1 +score", out) is not None, out)
     eb = new_ids(rs("new", "E", qb)[1])[0]
@@ -368,7 +371,7 @@ def main():
     rc, out = rs("run", eb, "--base", f"{hrun},{base_run}", "--script", stdin=blend); rb = (ids(out, "R") or ["R-NONEXX"])[0]
     rcp = rs("recipe", rb)[1]
     check("a post-process run can take several inputs; the lineage records them all", rc == 0 and score_in(out) is not None
-          and f"bases=['{hrun}', '{base_run}']" in rs("show", rb)[1] and hrun in rcp and base_run in rcp
+          and field(rb, "bases") == [hrun, base_run] and hrun in rcp and base_run in rcp
           and "average the input runs' predictions" in rcp, out + rcp)
     rc, out = rs("run", eb, "--base", f"{hrun},{r002}", "--script", stdin=blend)
     check("inputs from different protocols (different folds) are refused", rc != 0 and "different protocols" in out, out)
@@ -376,6 +379,40 @@ def main():
     check("handoff gives a new agent the best recipe, the assignments and the work in flight",
           rc == 0 and "## Assignments" in out and f"open {ev}" in out and "built by" in out and "## Directives" in out, out)
     check("report includes the best recipe", "## Best recipe" in rs("report")[1])
+
+    # --- deterministic work: close computes the comparison, sweeps are one experiment, reads answer the log's questions
+    setting("stagnation_k", 50)              # the stall checks are done; the comparisons below must not stall later ones
+    qsw, qcx = new_ids(rs("ideas", stdin="tuning | Boosting budget sweep\ntuning | A tiny boosting budget\n")[1])
+    esw = new_ids(rs("new", "E", qsw, "--compare", vh)[1])[0]
+    rc, out = rs("run", esw, "--like", hrun, "--sweep", "model.max_iter=5,50,400"); swr = sorted(set(ids(out, "R")))
+    check("--sweep queues one run per value in one experiment", rc == 0 and len(swr) == 3, out)
+    rc, out = rs("close", esw, "--verdict", "mixed", "--changed", stdin="The budget matters little past 50.")
+    check("close compares every run of a sweep with the comparison and mints from the best",
+          f"vs {vh} under proto-001" in out and all(r in out for r in swr) and "model.max_iter=5" in out and "minted" in out, out)
+    ecx = new_ids(rs("new", "E", qcx, "--compare", vh)[1])[0]
+    rs("run", ecx, "--like", hrun, "--", "model.max_iter=3")
+    rc, out = rs("close", ecx, "--verdict", "supported", stdin="Claimed better anyway.")
+    check("close warns when the verdict contradicts the numbers, and keeps the verdict",
+          rc == 0 and "warning: the numbers suggest unsupported" in out and "folds 0 better, 1 worse" in out, out)
+    rc, out = rs("show", qcx)
+    check("show Q lists its experiments, their runs' change and the verdict's comparison",
+          ecx in out and f"vs {vh}" in out and re.search(r"R-[2-9A-Z]{6}  0\.\d+ \(\+0\.\d+\)", out) is not None and "[+0." in out, out)
+    rc, out = rs("show", vp)
+    check("show V lists its submissions with status and public score", "submitted" in out and "scored 61.0" in out, out)
+    rc, out = rs("show", hrun)
+    check("show R lists its folds, variants and the solutions built on it", "folds:" in out and "variants:" in out and f"solutions: {vh}" in out, out)
+    rc, out = rs("show", hrun, "--raw"); check("show --raw prints the stored fields", rc == 0 and "protocol_hash:" in out, out)
+    rc, out = rs("submissions")
+    check("submissions lists each upload with its local and public scores", re.search(rf"{vp} +0\.\d+ +61\.0 +scored", out) is not None, out)
+    setting("submission_quota", 2)
+    rc, st = rs("status"); check("status gives the next free upload slot when the quota is used up", "next free slot" in st, st)
+    setting("submission_quota", 6)
+    rc, out = rs("timeline", "--last", "4")
+    check("timeline shows recent events, one per line", rc == 0 and len(out.strip().splitlines()) == 4 and f"closed {ecx}" in out, out)
+    rc, out = rs("search", "absolute_error")
+    check("search finds runs by their overrides, not only questions",
+          re.search(r"R-[2-9A-Z]{6} run 0\.\d+: python -m \S+ model=hgb \+model\.loss=absolute_error", out) is not None, out)
+    check("search finds notes", "note [directive]" in rs("search", "standing", "note")[1])
 
     # --- the run contract: any run writes oof.csv and preds_test.csv; the CLI scores them with the protocol's metric
     qsc, qcl, qfn, qro, qgb = new_ids(rs("ideas", stdin="model | A scripted model under the run contract\n"
@@ -400,7 +437,7 @@ def main():
     check("a multiclass run is scored with balanced accuracy", rc == 0 and 0.25 < (score_in(out) or 0) <= 1, out)
     rc, out = rs("run", ecl, "--", "data=cls", "protocol=proto-cls", "model=lgbm")
     check("lgbm handles a multiclass task", rc == 0, out)
-    vcl = ids(rs("close", ecl, "--verdict", "supported", "--changed", stdin="Bands work.")[1], "V")[0]
+    vcl = minted(rs("close", ecl, "--verdict", "supported", "--changed", stdin="Bands work.")[1])
     rs("new", "A", "--until", "+30m", "--submissions", "1", stdin="Self-test: check a label submission.")
     rc, out = rs("submit", vcl, "--check"); f = re.search(r"(artifacts/submissions/\S+\.csv)", out)
     labels = set(pd.read_csv(repo / f.group(1))["band"]) if f else set()
@@ -572,7 +609,7 @@ def main():
     check("--resume continues in the run's folder from its saved folds, to the uninterrupted run's score",
           rc == 0 and rc2 == 0 and "restored from checkpoint" in text and "attempt 2" in text
           and score_in(out) is not None and score_in(out) == score_in(out2), out + out2 + text[-300:])
-    check("the run records its attempts", "attempts=2" in rs("show", rint)[1])
+    check("the run records its attempts", field(rint, "attempts") == 2)
 
     setting("max_concurrent_runs", 1)
     rs1, _, _ = launch(esl, "--script", stdin=slow); until(lambda: done(rs1) == 1, 30)
