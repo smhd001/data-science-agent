@@ -5,6 +5,7 @@ uv venv && uv pip install -e .            # or: python -m venv .venv && pip inst
 python tools/research.py selftest          # ~4 minutes; must pass before anything else
 ./launch.sh                                # attended session;  ./launch.sh unattended  for overnight work
 ./launch.sh attended codex --worktree b    # a second agent (Codex) in ../<repo>-b: own code branch, shared record
+./launch.sh unattended claude --prompt task.txt > claude.jsonl   # headless, e.g. started by a script
 ```
 
 The bootstrap and resume prompts are in the framework specification. `ml_project` is a placeholder

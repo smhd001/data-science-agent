@@ -724,6 +724,12 @@ def main():
     out = subprocess.run(["./launch.sh"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh starts Claude as main/claude with the project's settings passed explicitly",
           out.startswith("main/claude ") and f"--settings {repo}/.claude/settings.json" in out and "--model opus" in out, out)
+    (repo / "prompt.txt").write_text("Work on the contest.")
+    out = subprocess.run(["./launch.sh", "unattended", "codex", "--prompt", "prompt.txt"], cwd=repo, capture_output=True, text=True, env=fake).stdout
+    check("launch.sh --prompt runs Codex headless (exec --json) with the prompt", out.startswith("main/codex exec --json --sandbox danger-full-access Work on"), out)
+    out = subprocess.run(["./launch.sh", "unattended", "claude", "sonnet", "--prompt", "prompt.txt"], cwd=repo, capture_output=True, text=True, env=fake).stdout
+    check("launch.sh --prompt runs Claude headless in auto mode, streaming JSON",
+          out.startswith("main/claude -p Work on the contest.") and "--model sonnet --permission-mode auto --output-format stream-json" in out, out)
 
     # --- corrections and integrity
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)
