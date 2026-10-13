@@ -74,8 +74,14 @@ command and your session. `wait [R-…]` (default: your runs) waits until they e
 start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
 `run … --wait` is `run`, then `wait`.
 `max_concurrent_runs` runs go at once on this machine (all agents together) and the rest wait in order; each gets every
-core, shared when runs overlap. `min_free_gpu_mb` (opt-in) also holds a queued run until a GPU has that much free
-memory. `status` shows each run's progress and ETA, or why it waits.
+core, shared when runs overlap. A queued run also waits until its memory fits (on by default): what is available,
+less what it is expected to take at its peak (its earlier attempt, the run it repeats with `--like`, or recent runs of
+the same model or script) and what the running runs are expected to add, must leave `min_free_ram_mb`. If set, it also waits until a
+GPU has `min_free_gpu_mb` free. If memory nearly runs out while runs share the machine, the run holding the most,
+of those that started after the oldest, is evicted: back to the front of the queue, to start again once its peak fits
+(evicted twice, it runs alone), resuming from its checkpoints. A run that needs many gigabytes: say so in a message to
+the other agents, and keep its threads and copies of the data in check. `status` shows each run's progress, ETA and
+memory, or why it waits.
 `stop R-…` ends a queued or running run; `run … --timeout MIN` ends one that runs longer. `run --resume R-…` starts a
 stopped, timed-out or crashed run again in its folder, with its code and command and `RESEARCH_RESUME=1`: `train.py`
 skips the folds it saved. A long `--script` run does the same with the package's `checkpoint` module: `progress(done,

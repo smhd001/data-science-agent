@@ -15,7 +15,9 @@ contest:
   external_data_allowed: false
   pretrained_allowed: true
 max_concurrent_runs: 2     # runs at once on this machine, all agents together; `run` queues the rest. Each run gets
-                           # every core, shared when runs overlap; lower it when memory, not CPU, is the limit
+                           # every core, shared when runs overlap; memory is guarded by min_free_ram_mb
+min_free_ram_mb: 2000      # RAM guard: a queued run starts only if this much memory remains after its expected peak;
+                           # under half of it, a newer run is evicted (0: off)
 min_free_gpu_mb: null      # GPU guard (opt-in): a queued run starts only when a GPU has this much free memory
 stagnation_k: 6
 promotion_judge: null      # local | public_when_scored | both. Decide at bootstrap: is the public leaderboard large and

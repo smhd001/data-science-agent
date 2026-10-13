@@ -77,6 +77,7 @@ def main():
           external_data_allowed: false
           pretrained_allowed: true
         max_concurrent_runs: 2
+        min_free_ram_mb: 0
         min_free_gpu_mb: null
         stagnation_k: 2
         promotion_judge: local
@@ -664,6 +665,41 @@ def main():
     rc, out = rs("wait", rg, extra_env=path)
     check("the guarded run starts once the memory is free", rc == 0 and f"{rg} succeeded" in out, out)
     setting("min_free_gpu_mb", "null")
+    setting("min_free_ram_mb", 10 ** 9)
+    rm, rc, out = launch(esl, "--script", stdin=median)
+    until(lambda: (RUNS / rm / "supervisor.txt").exists() and "waiting for memory" in (RUNS / rm / "supervisor.txt").read_text(), 15)
+    rc, st = rs("status")
+    check("the RAM guard holds a queued run while too little memory is available", re.search(rf"(?m)^queued +{rm} +waiting for memory", st) is not None, st)
+    setting("min_free_ram_mb", 0)
+    rc, out = rs("wait", rm); check("the run starts once the guard allows it", rc == 0 and f"{rm} succeeded" in out, out)
+    setting("max_concurrent_runs", 3)                # memory nearly gone with runs sharing the machine: of those that
+    pause = "import time; time.sleep(25)\n" + median  # started after the oldest, the one holding the most makes room
+    big = "import time, numpy as np; x = np.ones(40_000_000); time.sleep(25)\n" + median            # about 300 MB more
+    mem = lambda rid: int((RUNS / rid / "memory").read_text()) if (RUNS / rid / "memory").exists() else 0
+    ra, _, _ = launch(esl, "--script", stdin=pause); until(lambda: events("run_start", ra), 20)
+    rb, _, _ = launch(esl, "--script", stdin=big); until(lambda: events("run_start", rb), 20)
+    rc_, _, _ = launch(esl, "--script", stdin=pause); until(lambda: events("run_start", rc_), 20)
+    until(lambda: mem(rb) > mem(rc_) + 250, 15)
+    rc, st = rs("status")
+    check("status shows each running run's memory", re.search(rf"(?m)^running +{rb} .*\d MB", st) is not None, st)
+    setting("min_free_ram_mb", 10 ** 9)
+    evicted = until(lambda: events("run_evicted", rb), 25)
+    setting("min_free_ram_mb", 0)
+    check("when memory runs low the run holding the most, of those newer than the oldest, is evicted; the others go on",
+          evicted and not events("run_evicted", ra) and not events("run_evicted", rc_), f"{mem(ra)} {mem(rb)} {mem(rc_)} MB")
+    rc, out = rs("wait", ra, rb, rc_)
+    check("the evicted run starts again from the front of the queue, resumes and finishes",
+          rc == 0 and f"{rb} succeeded" in out and field(rb, "attempts") == 2, out)
+    setting("max_concurrent_runs", 2)                # a queued run's expected peak counts: here that of the run it repeats
+    ra, _, _ = launch(esl, "--script", stdin=pause); until(lambda: events("run_start", ra), 20)
+    free = next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable:"))
+    setting("min_free_ram_mb", max(1, free - 150))
+    rd, _, _ = launch(esl, "--like", rb)
+    held = until(lambda: (RUNS / rd / "supervisor.txt").exists() and f"({rb}, which it repeats)" in (RUNS / rd / "supervisor.txt").read_text(), 20)
+    setting("min_free_ram_mb", 0)
+    check("the RAM guard counts the peak a queued run is expected to reach (from the run it repeats)", held,
+          (RUNS / rd / "supervisor.txt").read_text() if (RUNS / rd / "supervisor.txt").exists() else "")
+    rs("stop", ra, rd, stdin="selftest: done with the guard")
 
     # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
     rc, out = rs("worktree", "side")

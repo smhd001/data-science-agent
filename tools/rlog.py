@@ -269,13 +269,18 @@ def derive() -> State:
             else:                               # logs from before queued runs
                 st.runs[ref] = {**e, "id": ref}
                 if e["e"] in st.experiments: st.experiments[e["e"]]["runs"].append(ref)
-            r = st.runs[ref]; r.update(status="running", started=e["t"], attempts=r.get("attempts", 0) + 1)
+            r = st.runs[ref]; r.update(status="running", started=e["t"], started_i=i, attempts=r.get("attempts", 0) + 1)
+        elif t == "run_evicted" and ref in st.runs:     # stopped to make room in memory; back at the front of the queue
+            r = st.runs[ref]; n = r.get("evictions", 0) + 1  # (it keeps _qi); evicted twice, it runs alone
+            r.update(status="queued", queued_at=e["t"], evicted_at=e["t"], evictions=n, alone=n >= 2,
+                     peak_mb=max(r.get("peak_mb") or 0, e.get("peak_mb") or 0))
         elif t == "run_resumed" and ref in st.runs:     # back in the queue, in the same folder (attempts counts starts)
             r = st.runs[ref]; r.update(status="queued", _qi=i, queued_at=e["t"], **({"timeout_min": e["timeout_min"]} if "timeout_min" in e else {}))
             for k in ("score", "metrics", "error", "ended", "public_only", "resources", "artifacts"): r.pop(k, None)
         elif t == "run_end" and ref in st.runs:
-            st.runs[ref].update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env", "by")})
-            st.runs[ref]["ended"] = e["t"]
+            r = st.runs[ref]; r.update({k: v for k, v in e.items() if k not in ("id", "t", "type", "ref", "env", "by")})
+            r["ended"] = e["t"]; mb = (e.get("resources") or {}).get("max_rss_mb")   # peak_mb: the most it took, any attempt
+            if mb: r["peak_mb"] = max(r.get("peak_mb") or 0, mb)
         elif t == "close" and ref in st.experiments:
             st.experiments[ref]["closed"] = e["t"]; st.experiments[ref]["closed_i"] = i
         elif t == "solution":

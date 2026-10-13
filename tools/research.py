@@ -466,6 +466,7 @@ def queue_run(st, e, a, overrides, script, like) -> str:
            code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
            protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, host=socket.gethostname(),
            model=model, timeout_min=a.timeout, **({"base": base["id"], "bases": [b["id"] for b in bases]} if base else {}),
+           **({"script_hash": hashlib.sha256(script.encode()).hexdigest()[:12]} if script is not None else {}),
            **({"like": like["id"]} if like else {}))
     return rid
 
@@ -502,7 +503,7 @@ def launched(rids, a):
         (ahead, running), r = pos[rid], st.runs[rid]
         label = " ".join(o for o in r.get("overrides") or [] if len(rids) > 1 and o in sweep_values(a))
         print(f"{rid} launched" + (f" ({label})" if label else "")
-              + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})" if running + ahead >= cap else ""))
+              + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})" if ahead or running >= cap else ""))
     print(("They run" if len(rids) > 1 else "It runs") + " in the background and outlive this command and this session.")
     if a.wait: sys.exit(wait_for(rids, WAIT_MIN))
     print(f"  wait:  python tools/research.py wait {' '.join(rids)}   (up to {WAIT_MIN} min; `wait --timeout 0` waits "
@@ -532,6 +533,11 @@ def load_manifest() -> dict:
 def gpu_guard_available():
     if project().get("min_free_gpu_mb") and not shutil.which("nvidia-smi"):
         fail("min_free_gpu_mb is set in research/project.md, but there is no nvidia-smi to measure free GPU memory")
+
+def ram_available_mb():
+    """Memory available to new processes (MemAvailable), in MB; None where /proc/meminfo doesn't exist."""
+    try: return next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError): return None
 
 def gpu_free_mb():
     """The most free memory on any GPU, in MB (None if nvidia-smi gives no reading)."""
@@ -568,23 +574,19 @@ def heartbeat(rdir: Path):
         while True: (rdir / "heartbeat").touch(); time.sleep(HEARTBEAT_S)
     threading.Thread(target=beat, daemon=True).start()
 
+SPAWN = ("import subprocess, sys; out = open(sys.argv[1], 'a'); print(subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL,"
+         " stdout=out, stderr=out, start_new_session=True).pid)")
+
 def spawn_supervisor(rid):
-    """Start the run's supervisor in its own session and outside this process's tree (an intermediate process starts
-    it and exits), so neither closing the agent's shell nor a tool killing this command's process tree ends it."""
+    """Start the run's supervisor in its own session and outside this process's tree (a short-lived helper starts it
+    and exits), so neither closing the agent's shell nor a tool killing this command's process tree ends it. A helper
+    process, not fork(): this process may already run library threads, and forking those can deadlock."""
     rdir = RUNS / rid; env = {**os.environ, "RESEARCH_AGENT": agent()}
     cmd = [sys.executable, str(Path(__file__).resolve()), "_supervise", rid]
-    rfd, wfd = os.pipe(); mid = os.fork()
-    if mid == 0:
-        try:
-            os.close(rfd)
-            with open(rdir / "supervisor.txt", "a") as out:
-                p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
-            os.write(wfd, str(p.pid).encode())
-        finally:
-            os._exit(0)
-    os.close(wfd); pid = os.read(rfd, 32).decode(); os.close(rfd); os.waitpid(mid, 0)
-    if not pid: fail(f"could not start the supervisor of {rid}; see artifacts/runs/{rid}/supervisor.txt, then `reconcile`")
+    p = subprocess.run([sys.executable, "-c", SPAWN, str(rdir / "supervisor.txt"), *cmd], cwd=ROOT, env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if p.returncode or not p.stdout.strip():
+        fail(f"could not start the supervisor of {rid}: {p.stderr.strip()[-300:]}; then `reconcile`")
 
 def on_host(st, status):
     h = socket.gethostname()
@@ -595,19 +597,97 @@ def queue_position(st, r) -> tuple[int, int]:
     ahead = [q for q in on_host(st, "queued") if q["_qi"] < r["_qi"] and supervisor_alive(q)]
     return len(ahead), len([x for x in on_host(st, "running") if supervisor_alive(x)])
 
+PAGE_MB = os.sysconf("SC_PAGE_SIZE") / 2 ** 20
+
+def group_rss_mb(pgid) -> int:
+    """Resident memory of a run's process group (the run and its workers), in MB; 0 where /proc doesn't exist."""
+    try: pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError: return 0
+    total = 0
+    for d in pids:
+        try: f = open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError): continue
+        if f[2] == str(pgid): total += int(f[21])
+    return round(total * PAGE_MB)
+
+def rss_now(r) -> int:
+    """A running run's memory, in MB, as its supervisor measured it in the last second."""
+    try: return int((RUNS / r["id"] / "memory").read_text())
+    except (OSError, ValueError): return 0
+
+def mem_estimate(st, r):
+    """(MB, source): the memory run r is expected to take at its peak, from its own earlier attempts, the run it
+    repeats (--like), or the largest of the last three succeeded runs of its kind on this machine: train.py runs of
+    the same model, or runs of the same script. (None, None) without such history."""
+    if r.get("peak_mb"): return r["peak_mb"], "its earlier attempt"
+    like = st.runs.get(r.get("like") or "") or {}
+    if like.get("peak_mb"): return like["peak_mb"], f"{like['id']}, which it repeats"
+    kind = lambda x: ("script", x["script_hash"]) if x.get("script_hash") else ("model", x.get("model"))
+    same = sorted((x for x in st.runs.values() if x["status"] == "succeeded" and x.get("peak_mb") and kind(x) == kind(r)
+                   and x.get("host") == r.get("host") and (x.get("model") or x.get("script_hash"))), key=lambda x: x.get("ended") or "")[-3:]
+    if not same: return None, None
+    top = max(same, key=lambda x: x["peak_mb"])
+    return top["peak_mb"], (f"{top['id']}, the largest of the last {len(same)} " + ("runs of the same script" if r.get("script_hash") else f"{r['model']} runs"))
+
+def memory_wait(st, r, live, ram):
+    """Why run r must wait for memory, else None. What is available, less what r is expected to take at its peak and
+    what the running runs are expected to add to what they hold now, must leave min_free_ram_mb."""
+    free = ram_available_mb()
+    if free is None: return None
+    grow = 0
+    for x in live:
+        est, _ = mem_estimate(st, x)
+        if est is not None: grow += max(0, est - rss_now(x))
+        elif (now() - parse_t(x["started"])).total_seconds() < 60:
+            return f"waiting: {x['id']} started under a minute ago with no earlier run to say how much memory it takes"
+    est, src = mem_estimate(st, r) if live else (None, None)    # with nothing running, waiting wouldn't make room
+    if free - grow - (est or 0) >= ram: return None
+    return (f"waiting for memory: {free} MB available" + (f", the running runs expected to take {grow} MB more" if grow else "")
+            + (f", this run about {est} MB ({src})" if est else "") + f"; min_free_ram_mb {ram} must remain")
+
 def blocked(st, r):
-    """Why queued run r can't start yet; None when it can."""
+    """Why queued run r can't start yet; None when it can. Runs start in queue order."""
     p = project(); cap = p.get("max_concurrent_runs", 1)
     ahead, running = queue_position(st, r)
-    if running + ahead >= cap: return f"waiting for a slot: {running} running, {ahead} queued ahead (max_concurrent_runs {cap})"
-    need = p.get("min_free_gpu_mb")
+    if ahead: return f"waiting in line: {ahead} queued ahead, {running} running"
+    if running >= cap: return f"waiting for a slot: {running} running (max_concurrent_runs {cap})"
+    live = [x for x in on_host(st, "running") if supervisor_alive(x)]
+    solo = next((x["id"] for x in live if x.get("alone")), None)
+    if solo: return f"waiting: {solo} runs alone (evicted twice for memory)"
+    if r.get("alone") and live: return f"waiting to run alone (evicted twice for memory): {len(live)} running"
+    ram, need = p.get("min_free_ram_mb"), p.get("min_free_gpu_mb")
+    if ram:
+        why = memory_wait(st, r, live, ram)
+        if why: return why
     if need:
-        recent = [x["id"] for x in on_host(st, "running") if (now() - parse_t(x["started"])).total_seconds() < 60]
-        if recent: return f"waiting: {recent[-1]} started under a minute ago, and its GPU memory may not show yet"
+        recent = [x["id"] for x in live if (now() - parse_t(x["started"])).total_seconds() < 60]
+        if recent: return f"waiting: {recent[-1]} started under a minute ago, and its GPU memory use may not show yet"
         free = gpu_free_mb()
         if free is None: return "waiting: nvidia-smi gives no reading of free GPU memory"
         if free < need: return f"waiting for GPU memory: {free} MB free, min_free_gpu_mb {need}"
     return None
+
+_RAM = [0.0, None]
+
+def evict_for_memory(rid, peak):
+    """When memory nearly runs out while runs share the machine, the run that holds the most, of those that started
+    after the oldest, makes room. If that is run rid, record its eviction and return the reason; else None. Evicted,
+    it goes back to the front of the queue and starts again once its peak fits, resuming from its checkpoints."""
+    if time.time() - _RAM[0] > 10: _RAM[:] = [time.time(), project().get("min_free_ram_mb")]   # the setting, re-read every 10 s
+    ram, avail = _RAM[1], ram_available_mb()
+    if not ram or avail is None or avail >= ram / 2: return None
+    with queue_lock():                           # one decision at a time, and none while the last eviction frees memory
+        st = derive(); live = [x for x in on_host(st, "running") if supervisor_alive(x)]
+        if len(live) < 2 or any((now() - parse_t(x["evicted_at"])).total_seconds() < 10 for x in st.runs.values() if x.get("evicted_at")):
+            return None
+        oldest = min(live, key=lambda x: x.get("started_i", 0))
+        victim = max((x for x in live if x is not oldest), key=lambda x: (rss_now(x), x.get("started_i", 0)))
+        if victim["id"] != rid: return None
+        why = (f"evicted: {avail} MB of memory available, under half of min_free_ram_mb {ram}; of the runs that started "
+               f"after the oldest ({oldest['id']}) it held the most ({rss_now(victim)} MB); back at the front of the queue, "
+               "to resume from its checkpoints once its peak fits")
+        append("run_evicted", rid, reason=why, peak_mb=peak)
+        return why
 
 @contextmanager
 def queue_lock():
@@ -661,6 +741,8 @@ def live_line(r, log=False) -> str:
             d, n, d0 = pr.get("done") or 0, pr["total"], r.get("progress_from") or 0
             bits.append(f"{pr.get('unit') or 'step'} {d}/{n}")
             if n > d > d0: bits.append(f"ETA {dur(el * (n - d) / (d - d0))}")
+        mb = rss_now(r)
+        if mb: bits.append(f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb} MB")
         if r.get("timeout_min"): bits.append(f"timeout {r['timeout_min']:g}m")
         if (r.get("attempts") or 1) > 1: bits.append(f"attempt {r['attempts']}")
         out += "  " + ", ".join(bits)
@@ -750,25 +832,31 @@ def cmd__supervise(a):
     heartbeat(rdir); said = [None]
     def say(msg):
         if msg != said[0]: print(f"{iso(now())[11:19]} {msg}", flush=True); said[0] = msg
-    child = None
+    child = None; peak = 0
     try:
-        while True:                                          # 1. wait for a slot
-            with queue_lock():
-                st = derive(); r = st.runs.get(rid)
-                if not r or r["status"] != "queued": return say(f"nothing to do: the run is {r and r['status']}")
-                if stopping(): append("run_end", rid, status="stopped", error=stop_reason(rdir)); return say("stopped in the queue")
-                why = blocked(st, r)
-                if not why: child, t0, attempt = start(rid, rdir, L, r); break
-            say(why); time.sleep(2)
-        say(f"started attempt {attempt}: pid {child.pid}")
-        limit, end = 60 * (r.get("timeout_min") or 0), None  # 2. watch
         while True:
-            try: rc = child.wait(timeout=1); break
-            except subprocess.TimeoutExpired: pass
-            if stopping() or (limit and time.time() - t0 > limit):
-                end = ("stopped", stop_reason(rdir)) if stopping() else ("timed_out", f"timed out after {r['timeout_min']:g} min")
-                say(end[1]); kill_group(child.pid); rc = child.wait(); break
-        finish(rid, rdir, L, rc, end, t0); say(f"recorded the end (exit {rc})")   # 3. score and record
+            while True:                                      # 1. wait for a slot
+                with queue_lock():
+                    st = derive(); r = st.runs.get(rid)
+                    if not r or r["status"] != "queued": return say(f"nothing to do: the run is {r and r['status']}")
+                    if stopping(): append("run_end", rid, status="stopped", error=stop_reason(rdir)); return say("stopped in the queue")
+                    why = blocked(st, r)
+                    if not why: child, t0, attempt = start(rid, rdir, L, r); break
+                say(why); time.sleep(2)
+            say(f"started attempt {attempt}: pid {child.pid}")
+            limit, end, evicted = 60 * (r.get("timeout_min") or 0), None, None   # 2. watch
+            while True:
+                try: rc = child.wait(timeout=1); break
+                except subprocess.TimeoutExpired: pass
+                rss = group_rss_mb(child.pid); peak = max(peak, rss)     # measured each second, for status and eviction
+                (rdir / ".memory").write_text(str(rss)); os.replace(rdir / ".memory", rdir / "memory")
+                if stopping() or (limit and time.time() - t0 > limit):
+                    end = ("stopped", stop_reason(rdir)) if stopping() else ("timed_out", f"timed out after {r['timeout_min']:g} min")
+                    say(end[1]); kill_group(child.pid); rc = child.wait(); break
+                evicted = evict_for_memory(rid, peak)        # memory nearly gone: make room if this run should
+                if evicted: say(evicted); kill_group(child.pid); child.wait(); break
+            if not evicted: break
+        finish(rid, rdir, L, rc, end, t0, peak); say(f"recorded the end (exit {rc})")   # 3. score and record
     except Exception as ex:
         import traceback; traceback.print_exc()
         if child and child.poll() is None: kill_group(child.pid)
@@ -789,7 +877,7 @@ def start(rid, rdir, L, r):
     append("run_start", rid, pid=child.pid, progress_from=done0)       # attempts: derive counts the starts
     return child, time.time(), attempt
 
-def finish(rid, rdir, L, rc, end, t0):
+def finish(rid, rdir, L, rc, end, t0, peak=0):
     """Score the run from the files it wrote (the CLI scores every run) and record its end."""
     bdir = Path(L["base_dir"]) if L.get("base_dir") else None; m = {}
     if end: status, err = end
@@ -802,7 +890,7 @@ def finish(rid, rdir, L, rc, end, t0):
         err = None if status == "succeeded" else (m.get("alignment") if rc == 0 else f"exit {rc}")
     append("run_end", rid, status=status, score=m.get("score"), metrics=m,
            resources={"seconds": round(time.time() - t0, 1),
-                      "max_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024)},
+                      "max_rss_mb": max(peak, round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024))},
            error=err, **({"public_only": m.get("public_only")} if bdir else {}))
 
 
@@ -1442,6 +1530,7 @@ def event_line(st, e) -> str:
         "run_queued": lambda: f"run {ref} queued in {e.get('e')}: {e.get('command', '')[:80]}",
         "run_start": lambda: f"run {ref} started",
         "run_resumed": lambda: f"run {ref} resumed",
+        "run_evicted": lambda: f"run {ref} evicted for memory (back at the front of the queue)",
         "run_end": lambda: f"run {ref} {e.get('status')}" + (f" {e['score']:.5f}" if e.get("score") is not None else f": {e.get('error') or ''}"[:80]),
         "verdict": lambda: f"verdict {e.get('q')} {e.get('value')}: {e.get('reason', '')[:90]}{cmp_short(e.get('comparison'))}",
         "close": lambda: f"closed {ref}",
