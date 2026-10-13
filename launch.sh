@@ -26,6 +26,7 @@ fi
 export RESEARCH_AGENT="${wt:-main}/$tool"
 if [ "$mode" = unattended ]; then export RESEARCH_UNATTENDED=1; else unset RESEARCH_UNATTENDED; fi   # read by the Stop hook
 [ -d .venv/bin ] && export PATH="$PWD/.venv/bin:$PATH"     # `python` is the project's environment
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"     # this checkout's package, not another worktree's install
 if [ "$tool" = codex ]; then
   args=(--sandbox danger-full-access); [ -n "$model" ] && args+=(--model "$model")
   [ -n "$prompt" ] && exec codex exec --json "${args[@]}" "$prompt"

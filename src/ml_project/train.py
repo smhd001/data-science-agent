@@ -58,6 +58,7 @@ def main(argv):
         else:
             feats, model = fit(tr)
             oof[va] = guess(feats, model, train[va]); checkpoint.save(f"fold{k}", oof=oof[va])
+            del feats, model                               # free this fold's model before the next one is fitted
         checkpoint.progress(k + 1, steps, "fit")
     feats, model = fit(np.ones(len(train), bool))          # test predictions: refit on all training rows
     test_pred = guess(feats, model, test); checkpoint.progress(steps, steps, "fit")

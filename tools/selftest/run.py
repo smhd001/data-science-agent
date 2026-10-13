@@ -64,7 +64,7 @@ def main():
         contest:
           started_at: "2020-01-01T00:00:00Z"
           deadline: "2099-01-01T00:00:00Z"
-          submission_quota: 6
+          uploads_per_window: 6
           quota_window_hours: 1
           failed_submissions_count: false
           final_selection_count: 1
@@ -225,7 +225,7 @@ def main():
     tf.write_text(original)
     rc, st = rs("status"); check("restored tools/ matches the passing selftest again", "selftest" not in st, st)
 
-    rc, out = rs("close", e0, "--verdict", "supported", "--changed", stdin="Baseline established.")
+    rc, out = rs("close", e0, "--verdict", "supported", "--mint", stdin="Baseline established.")
     v0 = minted(out); check("closing mints a solution", bool(v0), out)
     rc, out = rs("promote", v0, stdin="Root baseline.")
     check("root baseline promotes", rc == 0, out)
@@ -234,7 +234,7 @@ def main():
     def experiment(qid, overrides, verdict, compare=v0, changed=True):
         rc, out = rs("new", "E", qid, *(["--compare", compare] if compare else []), stdin="")
         eid = ids(out, "E")[0]; rc2, out2 = rs("run", eid, "--", *overrides)
-        rc3, out3 = rs("close", eid, "--verdict", verdict, *(["--changed"] if changed else []), stdin=f"{verdict} in selftest")
+        rc3, out3 = rs("close", eid, "--verdict", verdict, *(["--mint"] if changed else []), stdin=f"{verdict} in selftest")
         return eid, minted(out3), out + out2 + out3
     _, vl, out = experiment(ql, ["model=linear"], "supported")
     rc, out = rs("promote", vl, stdin="Linear beats constant.")
@@ -278,7 +278,7 @@ def main():
 
     # --- a win on another axis revives the approach-level loser (kNN), not tuning
     rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
-    rc, out = rs("close", etr, "--verdict", "supported", "--changed", stdin="Absolute error handles the shifted scale better.")
+    rc, out = rs("close", etr, "--verdict", "supported", "--mint", stdin="Absolute error handles the shifted scale better.")
     vt = minted(out)
     setting("local_noise", 10)
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
@@ -329,9 +329,9 @@ def main():
           rc == 0 and "public-only" not in out and score_in(out) not in (None, round(field(best, "score"), 5)), out)
 
     # --- promotion_judge decides which evidence promotes: local | public_when_scored | both
-    out = rs("close", ep1, "--verdict", "supported", "--changed", stdin="Public-only scale.")[1]; vp = minted(out)
+    out = rs("close", ep1, "--verdict", "supported", "--mint", stdin="Public-only scale.")[1]; vp = minted(out)
     check("close suggests `postprocess` for an experiment that only post-processed", "axis=postprocess" in out, out)
-    vq = minted(rs("close", ep2, "--verdict", "unsupported", "--changed", stdin="Local got worse.")[1])
+    vq = minted(rs("close", ep2, "--verdict", "unsupported", "--mint", stdin="Local got worse.")[1])
     rs("submit", vp); rs("score", vp, "--public", "61.0")            # best scored 62.5; lower is better
     rs("submit", vq); rs("score", vq, "--public", "61.5")
     rc, st = rs("status")
@@ -357,7 +357,7 @@ def main():
     qm = new_ids(rs("ideas", stdin="model | Boosted trees under two protocols\n")[1])[0]
     em = new_ids(rs("new", "E", qm)[1])[0]
     r002 = (ids(rs("run", em, "--", "model=hgb", "protocol=proto-002")[1], "R") or ["R-NONEXX"])[0]; rs("run", em, "--", "model=hgb")
-    vm = minted(rs("close", em, "--verdict", "mixed", "--changed", stdin="Ran under both protocols.")[1])
+    vm = minted(rs("close", em, "--verdict", "mixed", "--mint", stdin="Ran under both protocols.")[1])
     check("close mints from the primary protocol's run, not the lowest score across protocols", field(vm, "protocol") == "proto-001")
 
     # --- the recipe: how the best is built and what each accepted change added, derived from the log
@@ -370,6 +370,8 @@ def main():
     hrun = field(vh, "run")
     qv, qb = new_ids(rs("ideas", stdin="model | Seed noise of the boosted trees\nensemble | Average the boosted trees and the best\n")[1])
     ev = new_ids(rs("new", "E", qv)[1])[0]
+    rc, st = rs("status")
+    check("status says the local seed gap isn't measured yet", "local seed gap not measured yet" in st, st)
     rc, out = rs("run", ev, "--like", hrun, "--", "seed=1"); rv = (ids(out, "R") or ["R-NONEXX"])[0]
     sv = field(rv, "overrides") or []
     check("run --like repeats a run's overrides with yours on top and records the variant",
@@ -409,7 +411,7 @@ def main():
     esw = new_ids(rs("new", "E", qsw, "--compare", vh)[1])[0]
     rc, out = rs("run", esw, "--like", hrun, "--sweep", "model.max_iter=5,50,400"); swr = sorted(set(ids(out, "R")))
     check("--sweep queues one run per value in one experiment", rc == 0 and len(swr) == 3, out)
-    rc, out = rs("close", esw, "--verdict", "mixed", "--changed", stdin="The budget matters little past 50.")
+    rc, out = rs("close", esw, "--verdict", "mixed", "--mint", stdin="The budget matters little past 50.")
     check("close compares every run of a sweep with the comparison and mints from the best",
           f"vs {vh} under proto-001" in out and all(r in out for r in swr) and "model.max_iter=5" in out and "minted" in out, out)
     ecx = new_ids(rs("new", "E", qcx, "--compare", vh)[1])[0]
@@ -417,9 +419,16 @@ def main():
     rc, out = rs("close", ecx, "--verdict", "supported", stdin="Claimed better anyway.")
     check("close warns when the verdict contradicts the numbers, and keeps the verdict",
           rc == 0 and "warning: the numbers suggest unsupported" in out and "folds 0 better, 1 worse" in out, out)
+    check("a supported close without --mint says how to make a solution of it", f"close {ecx} --mint" in out, out)
     rc, out = rs("show", qcx)
+    rs("wait", rv); rc, st = rs("status")
+    check("status shows the seed gap measured by repeating a recipe with another seed",
+          re.search(rf"measured local seed gap \d\.\d{{5}} \({rv} vs {hrun}", st) is not None, st)
     check("show Q lists its experiments, their runs' change and the verdict's comparison",
           ecx in out and f"vs {vh}" in out and re.search(r"R-[2-9A-Z]{6}  0\.\d+ \(\+0\.\d+\)", out) is not None and "[+0." in out, out)
+    rc, out = rs("show", "proto-001")
+    check("show proto-… prints the protocol, its runs and its validity check",
+          rc == 0 and "evaluation/protocols/proto-001.yaml" in out and "scored runs; best R-" in out and "validity:" in out, out)
     rc, out = rs("show", vp)
     check("show V lists its submissions with status and public score", "submitted" in out and "scored 61.0" in out, out)
     rc, out = rs("show", hrun)
@@ -427,9 +436,9 @@ def main():
     rc, out = rs("show", hrun, "--raw"); check("show --raw prints the stored fields", rc == 0 and "protocol_hash:" in out, out)
     rc, out = rs("submissions")
     check("submissions lists each upload with its local and public scores", re.search(rf"{vp} +0\.\d+ +61\.0 +scored", out) is not None, out)
-    setting("submission_quota", 2)
+    setting("uploads_per_window", 2)
     rc, st = rs("status"); check("status gives the next free upload slot when the quota is used up", "next free slot" in st, st)
-    setting("submission_quota", 6)
+    setting("uploads_per_window", 6)
     rc, out = rs("timeline", "--last", "4")
     check("timeline shows recent events, one per line", rc == 0 and len(out.strip().splitlines()) == 4 and f"closed {ecx}" in out, out)
     rc, out = rs("search", "absolute_error")
@@ -460,7 +469,7 @@ def main():
     check("a multiclass run is scored with balanced accuracy", rc == 0 and 0.25 < (score_in(out) or 0) <= 1, out)
     rc, out = rs("run", ecl, "--", "data=cls", "protocol=proto-cls", "model=lgbm")
     check("lgbm handles a multiclass task", rc == 0, out)
-    vcl = minted(rs("close", ecl, "--verdict", "supported", "--changed", stdin="Bands work.")[1])
+    vcl = minted(rs("close", ecl, "--verdict", "supported", "--mint", stdin="Bands work.")[1])
     rs("new", "A", "--until", "+30m", "--submissions", "1", stdin="Self-test: check a label submission.")
     rc, out = rs("submit", vcl, "--check"); f = re.search(r"(artifacts/submissions/\S+\.csv)", out)
     labels = set(pd.read_csv(repo / f.group(1))["band"]) if f else set()
@@ -480,7 +489,7 @@ def main():
         rc, out = rs("run", egb, "--", f"model={m}"); check(f"model={m} runs", rc == 0, out)
 
     # --- uploads: a command adapter, the kaggle preset, a queue for an uploader agent; duplicates, withdraw, late results
-    setting("submission_quota", 20); Q = repo / "artifacts" / "submit_queue"
+    setting("uploads_per_window", 20); Q = repo / "artifacts" / "submit_queue"
     rs("new", "A", "--until", "+60m", "--submissions", "8", stdin="Self-test: upload through the adapters.")
     (repo / "fake_upload.py").write_text("import datetime, json, sys\nprint('uploading', sys.argv[1])\n"
         "print(json.dumps({'status': 'scored', 'public': 63.3, 'uploaded_at': "
@@ -700,6 +709,22 @@ def main():
     check("the RAM guard counts the peak a queued run is expected to reach (from the run it repeats)", held,
           (RUNS / rd / "supervisor.txt").read_text() if (RUNS / rd / "supervisor.txt").exists() else "")
     rs("stop", ra, rd, stdin="selftest: done with the guard")
+    p = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'tools'); import research; "
+                        "print(research.ram_reserve({'min_free_ram_mb': 'auto'}), research.ram_reserve({'min_free_ram_mb': 1500}))"],
+                       cwd=repo, capture_output=True, text=True)
+    total = next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemTotal:"))
+    check("min_free_ram_mb: auto keeps 10% of the machine's memory free, at least 2000 MB; a number stays as given",
+          p.stdout.split() == [str(max(2000, total // 10)), "1500"], p.stdout + p.stderr[-300:])
+    setting("max_concurrent_runs", 1)                # agents take turns in the queue: one agent's sweep doesn't hold up another
+    short = "import time; time.sleep(3)\n" + median
+    x1, _, _ = launch(esl, "--script", stdin="import time; time.sleep(10)\n" + median); until(lambda: events("run_start", x1), 20)
+    x2, _, _ = launch(esl, "--script", stdin=short); x3, _, _ = launch(esl, "--script", stdin=short)
+    y1, _, _ = launch(esl, "--script", stdin=short, agent="other")
+    rc, out = rs("wait", x1, x2, x3, y1)
+    starts = {r: events("run_start", r)[-1]["t"] if events("run_start", r) else "~" for r in (x2, x3, y1)}
+    check("a run another agent queues later starts before this agent's further queued runs",
+          rc == 0 and starts[y1] <= starts[x2] <= starts[x3], f"{starts} {out[-300:]}")
+    setting("max_concurrent_runs", 2)
 
     # --- a worktree for a parallel agent: its own code, the one log, shared runs and data
     rc, out = rs("worktree", "side")
@@ -757,19 +782,21 @@ def main():
     rc, st = rs("status")
     check("status shows messages from the other agents", re.search(r"(?m)^message +\[other .*Take the next upload slot", st) is not None, st)
     check("the others line says when each agent was last active", re.search(r"others +other: A-\w+ .*last active", st) is not None, st)
-    rc, out = rs("close", ecx, "--changed")
-    check("close --changed mints later from an experiment closed without it", rc == 0 and "minted V-" in out, out)
-    rc, out = rs("close", ecx, "--changed")
+    rc, out = rs("close", ecx, "--mint")
+    check("close --mint mints later from an experiment closed without it", rc == 0 and "minted V-" in out, out)
+    rc, out = rs("close", ecx, "--mint")
     check("... once", rc != 0 and "already minted" in out, out)
     (repo / "preds_alt.csv").write_text("row,pred\n" + "".join(f"{i},1.0\n" for i in pd.read_csv(repo / "data/raw/sample_submission.csv")["id"]))
     p = subprocess.run([sys.executable, "-c", f"from {pkg}.submission import build; build('preds_alt.csv', 'data/raw/sample_submission.csv', 'sub_alt.csv')"],
                        cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo / "src")})
     check("submissions match predictions to the sample by the id column's position, not its name", p.returncode == 0, p.stderr[-300:])
-    for tool in ("claude", "codex"): (fb / tool).write_text('#!/bin/sh\necho "$RESEARCH_AGENT $@"\necho "unattended=$RESEARCH_UNATTENDED"\n'); (fb / tool).chmod(0o755)
+    for tool in ("claude", "codex"): (fb / tool).write_text('#!/bin/sh\necho "$RESEARCH_AGENT $@"\necho "unattended=$RESEARCH_UNATTENDED"\necho "pythonpath=$PYTHONPATH"\n'); (fb / tool).chmod(0o755)
     fake = {**os.environ, "PATH": f"{fb}:{os.environ.get('PATH', '')}"}
     out = subprocess.run(["./launch.sh", "unattended", "codex"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh starts Codex as main/codex, unsandboxed and never asking",
           out.startswith("main/codex ") and "--sandbox danger-full-access --ask-for-approval never" in out, out)
+    check("launch.sh puts the checkout's own src first on PYTHONPATH, so each worktree imports its own code",
+          f"pythonpath={repo}/src" in out or f"pythonpath={repo.resolve()}/src" in out, out)
     out = subprocess.run(["./launch.sh"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh starts Claude as main/claude with the project's settings passed explicitly",
           out.startswith("main/claude ") and f"--settings {repo}/.claude/settings.json" in out and "--model opus" in out

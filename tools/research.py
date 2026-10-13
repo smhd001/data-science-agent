@@ -470,6 +470,18 @@ def queue_run(st, e, a, overrides, script, like) -> str:
            **({"like": like["id"]} if like else {}))
     return rid
 
+def seed_gaps(st, pid):
+    """Measured noise under protocol pid: the score gap between a run and its `--like` variant that differs only in
+    seed, on the same data and script. [(gap, run, other)], largest first."""
+    out = []
+    for x in st.runs.values():
+        y = st.runs.get(x.get("like") or "")
+        if not y or x.get("protocol") != pid or any(z["status"] != "succeeded" or z.get("score") is None for z in (x, y)): continue
+        diff = set(x.get("overrides") or []) ^ set(y.get("overrides") or [])
+        if diff and all(override_key(o) == "seed" for o in diff) and all(x.get(k) == y.get(k) for k in ("protocol_hash", "data_hash", "script_hash")):
+            out.append((abs(x["score"] - y["score"]), x["id"], y["id"]))
+    return sorted(out, reverse=True)
+
 def override_key(o: str) -> str:
     """The config key an override sets: `+model.alpha=10` -> `model.alpha`."""
     return o.split("=", 1)[0].lstrip("+~")
@@ -534,6 +546,13 @@ def gpu_guard_available():
     if project().get("min_free_gpu_mb") and not shutil.which("nvidia-smi"):
         fail("min_free_gpu_mb is set in research/project.md, but there is no nvidia-smi to measure free GPU memory")
 
+def ram_reserve(p):
+    """min_free_ram_mb in MB: a number, or `auto` (10% of this machine's memory, at least 2000); None or 0: off."""
+    v = p.get("min_free_ram_mb")
+    if v != "auto": return v
+    try: return max(2000, next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemTotal:")) // 10)
+    except (OSError, StopIteration, ValueError): return None
+
 def ram_available_mb():
     """Memory available to new processes (MemAvailable), in MB; None where /proc/meminfo doesn't exist."""
     try: return next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable:"))
@@ -593,9 +612,22 @@ def on_host(st, status):
     return [r for r in st.runs.values() if r["status"] == status and r.get("host") == h]
 
 def queue_position(st, r) -> tuple[int, int]:
-    """(supervised queued runs ahead of r, runs running) on this machine; queue order is log order."""
-    ahead = [q for q in on_host(st, "queued") if q["_qi"] < r["_qi"] and supervisor_alive(q)]
-    return len(ahead), len([x for x in on_host(st, "running") if supervisor_alive(x)])
+    """(supervised queued runs ahead of r, runs running) on this machine. Runs evicted for memory go first; then the
+    agents take turns: each agent's runs in the order it queued them, the next turn going to the agent with the fewest
+    runs going, then to the one whose last run started longest ago, so one agent's sweep doesn't hold up another's."""
+    h = socket.gethostname(); running = [x for x in on_host(st, "running") if supervisor_alive(x)]
+    load, last, queues = {}, {}, {}
+    for x in running: load[x.get("by")] = load.get(x.get("by"), 0) + 1
+    for x in st.runs.values():
+        if x.get("host") == h and x.get("started_i") is not None: last[x.get("by")] = max(last.get(x.get("by"), -1), x["started_i"])
+    for q in sorted((q for q in on_host(st, "queued") if supervisor_alive(q) or q["id"] == r["id"]), key=lambda q: q["_qi"]):
+        queues.setdefault(q.get("by"), []).append(q)
+    evicted = lambda q: q.get("evicted_at") is not None and q.get("evicted_at") == q.get("queued_at")
+    order, turn = [], 1 << 40
+    while any(queues.values()):
+        a = min((b for b in queues if queues[b]), key=lambda b: (not evicted(queues[b][0]), load.get(b, 0), last.get(b, -1), queues[b][0]["_qi"]))
+        order.append(queues[a].pop(0)["id"]); load[a] = load.get(a, 0) + 1; turn += 1; last[a] = turn
+    return order.index(r["id"]) if r["id"] in order else len(order), len(running)
 
 PAGE_MB = os.sysconf("SC_PAGE_SIZE") / 2 ** 20
 
@@ -649,13 +681,13 @@ def blocked(st, r):
     """Why queued run r can't start yet; None when it can. Runs start in queue order."""
     p = project(); cap = p.get("max_concurrent_runs", 1)
     ahead, running = queue_position(st, r)
-    if ahead: return f"waiting in line: {ahead} queued ahead, {running} running"
+    if ahead: return f"waiting in line: {ahead} queued ahead (agents take turns), {running} running"
     if running >= cap: return f"waiting for a slot: {running} running (max_concurrent_runs {cap})"
     live = [x for x in on_host(st, "running") if supervisor_alive(x)]
     solo = next((x["id"] for x in live if x.get("alone")), None)
     if solo: return f"waiting: {solo} runs alone (evicted twice for memory)"
     if r.get("alone") and live: return f"waiting to run alone (evicted twice for memory): {len(live)} running"
-    ram, need = p.get("min_free_ram_mb"), p.get("min_free_gpu_mb")
+    ram, need = ram_reserve(p), p.get("min_free_gpu_mb")
     if ram:
         why = memory_wait(st, r, live, ram)
         if why: return why
@@ -673,7 +705,7 @@ def evict_for_memory(rid, peak):
     """When memory nearly runs out while runs share the machine, the run that holds the most, of those that started
     after the oldest, makes room. If that is run rid, record its eviction and return the reason; else None. Evicted,
     it goes back to the front of the queue and starts again once its peak fits, resuming from its checkpoints."""
-    if time.time() - _RAM[0] > 10: _RAM[:] = [time.time(), project().get("min_free_ram_mb")]   # the setting, re-read every 10 s
+    if time.time() - _RAM[0] > 10: _RAM[:] = [time.time(), ram_reserve(project())]   # the setting, re-read every 10 s
     ram, avail = _RAM[1], ram_available_mb()
     if not ram or avail is None or avail >= ram / 2: return None
     with queue_lock():                           # one decision at a time, and none while the last eviction frees memory
@@ -961,8 +993,8 @@ def cmd_close(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
     runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
-    if e["closed"]:                                   # minting later: closed without --changed, the runs still stand
-        if not a.changed: fail(f"{a.experiment} is already closed (`close {a.experiment} --changed` mints from it later)")
+    if e["closed"]:                                   # minting later: closed without --mint, the runs still stand
+        if not a.changed: fail(f"{a.experiment} is already closed (`close {a.experiment} --mint` mints from it later)")
         made = [v["id"] for v in st.solutions.values() if v["e"] == e["id"]]
         if made: fail(f"{a.experiment} is closed and already minted {', '.join(made)}")
         print(f"{e['id']} was closed; minting from its runs"); return mint(st, e, runs, a)
@@ -990,6 +1022,8 @@ def cmd_close(a):
         print(f"  note: {e['id']} only post-processed predictions (--base) but {e['q']} is on `{axis}`; "
               f"if `postprocess` fits, relabel it: amend {e['q']} --set axis=postprocess")
     if a.changed: mint(st, e, runs, a)
+    elif runs and a.verdict == "supported":
+        print(f"  no solution minted: `close {e['id']} --mint` makes its best run one, to compare against, promote and submit")
     st = derive(); left = remaining(st)
     if left is not None: print(f"  assignment: {abs(left):.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment(agent())['kind']})")
     nxt = next_candidate(st)
@@ -1128,7 +1162,7 @@ def cmd_submit(a):
     asg = st.active_assignment(agent()) or fail("no assignment of yours: submissions need the user's authorisation")
     used = subs_used(st, asg["id"])
     if used >= (asg.get("submissions") or 0): fail(f"assignment {asg['id']} allows {asg.get('submissions') or 0} submissions; {used} used")
-    q, not_before = c.get("submission_quota"), None
+    q, not_before = c.get("uploads_per_window"), None
     if q:
         win = timedelta(hours=c.get("quota_window_hours", 24))
         slot = next_slot([parse_t(rlog.upload_t(s)) for s in st.quota_used(c.get("quota_window_hours", 24), c.get("failed_submissions_count", False))],
@@ -1204,7 +1238,7 @@ def cmd_withdraw(a):
 def cmd_uploader_prompt(a):
     """A prompt for an agent that uploads from the queue (a browser agent here, or one on another machine)."""
     c = project().get("contest", {}); up = c.get("upload") or {}; q = queue_dir()
-    quota = f"{c.get('submission_quota')} uploads per {c.get('quota_window_hours', 24)} h" if c.get("submission_quota") else "no stated quota"
+    quota = f"{c.get('uploads_per_window')} uploads per {c.get('quota_window_hours', 24)} h" if c.get("uploads_per_window") else "no stated quota"
     print(f"""You upload contest submissions from a queue folder and report what the platform says. Upload nothing else.
 
 Queue: {q}  (on host {socket.gethostname()}; reach it over SSH if you run elsewhere)
@@ -1338,8 +1372,12 @@ def cmd_status(a):
         print("best        none")
     sus = [v for v in st.solutions if st.suspect(v)]
     if sus: print(f"suspect     {', '.join(sus)}")
+    gaps = seed_gaps(st, p.get("primary_protocol")); noise = p.get("local_noise") or 0
     print(f"judge       {p.get('promotion_judge') or 'UNSET (promote refuses)'}  primary {p.get('primary_protocol')}  "
-          f"noise local {p.get('local_noise') or 0} / public {c.get('public_noise')}")
+          f"noise local {noise} / public {c.get('public_noise')}"
+          + (f"; measured local seed gap {gaps[0][0]:.5f} ({gaps[0][1]} vs {gaps[0][2]}"
+             + (f", the largest of {len(gaps)}" if len(gaps) > 1 else "") + ")" + (": above local_noise, raise it" if gaps[0][0] > noise else "")
+             if gaps else "; local seed gap not measured yet (`run E-… --like R-… -- seed=1`)"))
     fr = st.frontier()
     print("frontier    " + "  ".join(f"{ax} {len(f['open'])}/{f['tested']}" for ax, f in fr.items()) + "   (open/tested)")
     nxt = next_candidate(st)
@@ -1405,7 +1443,7 @@ def sub_status(s) -> str:
     return "waiting for the uploader" if s.get("via") == "queue" else "recorded"
 
 def quota_line(st, c):
-    q = c.get("submission_quota")
+    q = c.get("uploads_per_window")
     if not q: return None
     win = c.get("quota_window_hours", 24); used = st.quota_used(win, c.get("failed_submissions_count", False))
     out = f"{max(0, q - len(used))}/{q} left in {win}h window"
@@ -1500,8 +1538,27 @@ def show_a(st, x):
           + f", {x.get('submissions', 0)} submission(s) allowed, {subs_used(st, x['id'])} used")
     print(f"  {x.get('instruction', '')}")
 
+def show_proto(st, pid):
+    """A protocol: its file, the runs scored under it, and its latest validity check."""
+    p, f = protocol(pid), protocol_path(pid)
+    print(f"{pid}  {f.relative_to(ROOT)}  hash {p['hash'][:12]}" + ("  (primary)" if project().get("primary_protocol") == pid else ""))
+    print("  " + f.read_text().strip().replace("\n", "\n  "))
+    runs = [r for r in st.runs.values() if r.get("protocol") == pid and r.get("score") is not None]
+    if runs:
+        best = runs[0]
+        for r in runs[1:]:
+            if better(p.get("direction", "minimize"), r["score"], best["score"]): best = r
+        old = sum(r["protocol_hash"] != p["hash"] for r in runs)
+        print(f"  {len(runs)} scored runs; best {best['id']} {best['score']:.5f}" + (f"; {old} under an earlier version of the file" if old else ""))
+    ev = [v for v in st.validity if v.get("protocol_hash") == p["hash"]]
+    if ev:
+        adv = (ev[-1].get("summary") or {}).get("adversarial") or {}; fs = ev[-1].get("findings", [])
+        print(f"  validity: holdout-vs-test AUC {adv.get('protocol')}, random-vs-test {adv.get('random')}; "
+              f"{len(fs)} findings ({sum(x['severity'] == 'high' for x in fs)} high)  (`validity {pid}` for the details)")
+
 def cmd_show(a):
     st = derive(); i = a.id
+    if i.startswith("proto-") and protocol_path(i).exists(): return show_proto(st, i)
     ent = (st.questions.get(i) or st.experiments.get(i) or st.runs.get(i) or st.solutions.get(i) or st.assignments.get(i))
     if not ent: fail(f"unknown id {i}")
     if a.raw:                         # the stored fields, for questions about what the log holds
@@ -1908,7 +1965,9 @@ def main():
     sp.add_parser("_stop_hook", help=argparse.SUPPRESS)
     x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", choices=VERDICTS)
     x.add_argument("-q", "--quiet", action="store_true", help="print only the minted solution ID")
-    x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")
+    x.add_argument("--mint", "--changed", dest="changed", action="store_true",
+                   help="make the best run a solution (V-...) to compare against, promote and submit")
+    x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")
     x = sp.add_parser("verdict"); x.add_argument("question"); x.add_argument("--value", required=True, choices=VERDICTS)
     x.add_argument("--evidence", nargs="*")
     x = sp.add_parser("promote"); x.add_argument("solution")

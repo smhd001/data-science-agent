@@ -31,6 +31,9 @@ invalidation.
 - `close` computes the comparison against `--compare` (the best run's change, per fold, every run of a sweep, and the
   verdict the numbers suggest), prints and records it. The reason says why, not the numbers again; if your verdict
   departs from what the numbers suggest, the reason says what decided it.
+- A solution (V-…) is what experiments compare against, `promote` makes best and `submit` uploads.
+  `close … --mint` makes the experiment's best run one: mint your baseline too, so there is something to compare
+  against. `close E-… --mint` on an experiment already closed mints from it later.
 - Read per-fold scores, not only the mean. A gain that isn't consistent across folds is `mixed`.
 - The validity check shows how each feature separates validation rows from test rows:
   1. separates under every holdout → the feature itself isn't comparable: drop or re-encode it;
@@ -40,7 +43,7 @@ invalidation.
 - `promotion_judge` in `research/project.md` says which evidence promotes: `local` (the primary protocol's score),
   `public_when_scored` (public decides once both have public scores) or `both` (win on one, lose on neither).
   A gain must exceed that judge's noise: `local_noise`, `contest.public_noise`. Measure them, don't guess: the
-  score gap between two seeds of one recipe (`run E-… --like R-… -- seed=1`).
+  score gap between two seeds of one recipe (`run E-… --like R-… -- seed=1`); `status` shows the gaps measured so far.
 - `status` shows, for solutions and their declared comparisons, how often public agreed when local said better or
   worse. If local's improvements rarely hold, revisit the primary protocol or `promotion_judge`.
 - A run that fails to execute is not evidence against the idea.
@@ -73,11 +76,12 @@ command and your session. `wait [R-…]` (default: your runs) waits until they e
 9 minutes: give the shell call a 10-minute limit. If a run is still going, it says how far it is. For a longer run,
 start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
 `run … --wait` is `run`, then `wait`.
-`max_concurrent_runs` runs go at once on this machine (all agents together) and the rest wait in order; each gets every
-core, shared when runs overlap. A queued run also waits until its memory fits (on by default): what is available,
-less what it is expected to take at its peak (its earlier attempt, the run it repeats with `--like`, or recent runs of
-the same model or script) and what the running runs are expected to add, must leave `min_free_ram_mb`. If set, it also waits until a
-GPU has `min_free_gpu_mb` free. If memory nearly runs out while runs share the machine, the run holding the most,
+`max_concurrent_runs` runs go at once on this machine (all agents together); the rest wait, each agent's in the order
+queued and the agents taking turns. Each run gets every core, shared when runs overlap. A queued run also waits until
+its memory fits (on by default): what is available, less what it is expected to take at its peak (its earlier
+attempt, the run it repeats with `--like`, or recent runs of the same model or script) and what the running runs are
+expected to add, must leave `min_free_ram_mb` (`auto`: 10% of the machine's memory, at least 2000 MB). If set, it also
+waits until a GPU has `min_free_gpu_mb` free. If memory nearly runs out while runs share the machine, the run holding the most,
 of those that started after the oldest, is evicted: back to the front of the queue, to start again once its peak fits
 (evicted twice, it runs alone), resuming from its checkpoints. A run that needs many gigabytes: say so in a message to
 the other agents, and keep its threads and copies of the data in check. `status` shows each run's progress, ETA and
@@ -132,7 +136,7 @@ next open question — keep going while time remains and the frontier has candid
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
-| `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
+| `close E-… --verdict … [--mint]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt` | contest |
 | `note --kind directive\|message\|environment\|framework_issue`, `amend ID --set k=v \| --retract`, `invalidate REF`, `validity [PROTO…]`, `manifest`, `reconcile`, `worktree NAME`, `selftest` | maintenance |
 
