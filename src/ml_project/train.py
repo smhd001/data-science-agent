@@ -59,7 +59,7 @@ def main(argv):
             feats, model = fit(tr)
             oof[va] = guess(feats, model, train[va]); checkpoint.save(f"fold{k}", oof=oof[va])
         checkpoint.progress(k + 1, steps, "fit")
-    feats, model = fit(np.ones(len(train), bool))          # test predictions: the protocol's refit_all recipe
+    feats, model = fit(np.ones(len(train), bool))          # test predictions: refit on all training rows
     test_pred = guess(feats, model, test); checkpoint.progress(steps, steps, "fit")
 
     cols = ["pred"] if width == 1 else [f"pred_{c}" for c in classes]

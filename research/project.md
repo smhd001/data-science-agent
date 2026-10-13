@@ -5,9 +5,7 @@ contest:
   submission_quota: null    # e.g. 3
   quota_window_hours: 24
   failed_submissions_count: false
-  final_selection_count: 1
-  unselected_default: best_public   # best_public | last | all_count | none
-  public_scale: 1           # public score = local metric x scale (100 if the leaderboard shows percent)
+  final_selection_count: 1  # how many solutions `final` may nominate
   public_noise: null        # public gap between two seeds of one recipe; needed before public scores can decide a promotion
   upload:                   # how `submit` reaches the platform
     via: manual             # manual (you upload, then `score`) | command | kaggle | queue (a browser or remote agent)

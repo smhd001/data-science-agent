@@ -1,10 +1,14 @@
 # Working in this repository
 
-The log is the record and `status` is the present. Start every session — and every time after the
-conversation is compacted — with `python tools/research.py status` (in Claude Code a hook puts it in your context at
-start, resume and after compaction); a new session or an agent taking over starts with `handoff`. Never read or write `research/log.jsonl` yourself: when no command answers a question about the record,
-note it with `note --kind framework_issue`. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take
-only IDs, numbers and choices.
+The log is the record and `status` is the present. Start every session — and every time after the conversation is
+compacted — with `python tools/research.py status` (in Claude Code a hook puts it in your context at start, resume and
+after compaction); a new session or an agent taking over starts with `handoff`. Never read or write
+`research/log.jsonl` yourself: when no command answers a question about the record, note it with
+`note --kind framework_issue`. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take only IDs,
+numbers and choices.
+Correct a record with `amend ID --set key=value` and undo one with `amend ID --retract`, by the ID the CLI shows:
+Q-, A-, V-…, or the ev-… printed next to a verdict, note, promotion, submission, score, final nomination or
+invalidation.
 
 ## Choosing what to try
 - Ideas are cheap: log several at once with `ideas`, one testable change per line, on the right axis (data, model,
@@ -15,13 +19,15 @@ only IDs, numbers and choices.
 - Prefer the axis touched least recently.
 - A sweep over a setting is one question with several runs, not a question per value:
   `run E-… --like R-… --sweep model.learning_rate=0.01,0.03,0.1` (repeat `--sweep` for every combination).
-- When `new E` reports a stall, run an outside review: `brief` prints the material (best recipe, recent verdicts,
-  rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
+- When `new E` reports a stall, run an outside review: `handoff --review` prints the material (best recipe, recent
+  verdicts, rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
   `ideas --origin review`, one citing a URL, arXiv id or DOI.
 - Act on findings. A validity finding or a data verdict should become a question on the axis it implies.
 
 ## Judging results
 - Declare `--compare V-…` before running whenever a result could matter; exploratory runs can't promote.
+- Close every experiment you open, with `--verdict skip` if you abandon it: an open experiment hides its question from
+  the frontier. `status` lists yours.
 - `close` computes the comparison against `--compare` (the best run's change, per fold, every run of a sweep, and the
   verdict the numbers suggest), prints and records it. The reason says why, not the numbers again; if your verdict
   departs from what the numbers suggest, the reason says what decided it.
@@ -67,7 +73,8 @@ command and your session. `wait [R-…]` (default: your runs) waits until they e
 start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
 `run … --wait` is `run`, then `wait`.
 `max_concurrent_runs` runs go at once on this machine (all agents together) and the rest wait in order; each gets every
-core, shared when runs overlap. `min_free_gpu_mb` (opt-in) also holds a queued run until a GPU has that much free memory. `status` shows each run's progress and ETA, or why it waits.
+core, shared when runs overlap. `min_free_gpu_mb` (opt-in) also holds a queued run until a GPU has that much free
+memory. `status` shows each run's progress and ETA, or why it waits.
 `stop R-…` ends a queued or running run; `run … --timeout MIN` ends one that runs longer. `run --resume R-…` starts a
 stopped, timed-out or crashed run again in its folder, with its code and command and `RESEARCH_RESUME=1`: `train.py`
 skips the folds it saved. A long `--script` run does the same with the package's `checkpoint` module: `progress(done,
@@ -77,7 +84,8 @@ total)` for the ETA, `save` / `load` for finished steps. After a reboot or a kil
 Each agent works in its own checkout: `./launch.sh attended opus --worktree NAME` (for another tool:
 `python tools/research.py worktree NAME`, then start it in `../<repo>-NAME`). The log, runs, data and `.venv` are
 shared; code is per branch. `status` shows your assignment and a line for the others; the submission quota is
-shared. Merge another agent's code with git when you want it.
+shared. Merge another agent's code with git when you want it; remove a finished checkout with
+`git worktree remove ../<repo>-NAME`.
 
 ## Delegating
 Send read-only investigations — profiling, long documents, web research — to the `investigate`
@@ -91,7 +99,8 @@ directive; directives are standing instructions that outlive the task.
 `contest.upload.via` in `research/project.md` says how files reach the platform. `manual`: you record, the user
 uploads, then `score`. `command` / `kaggle`: `submit` uploads and records the score itself. `queue`: `submit` queues
 the file (scheduled for the next free slot) for an uploader agent (`uploader-prompt` gives its prompt), and
-`collect --wait MIN` records results. `submit` refuses predictions identical to an earlier submission unless `--again`.
+`collect --wait MIN` records results; while `artifacts/submit_queue/STOP` exists the uploader uploads nothing.
+`submit` refuses predictions identical to an earlier submission unless `--again`.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
 next open question — keep going while time remains and the frontier has candidates.
 
@@ -108,12 +117,13 @@ next open question — keep going while time remains and the frontier has candid
 ## Commands
 | | |
 | --- | --- |
-| `status [--full]`, `show ID [--raw]`, `recipe [V-…\|R-…]`, `handoff`, `search terms`, `submissions [V-…] [--since 3h]`, `timeline [--since 2h] [--by AGENT]`, `report`, `brief` | read |
+| `status [--full]`, `show ID [--raw]`, `recipe [V-…\|R-…]`, `handoff [--review]`, `search terms`, `submissions [V-…] [--since 3h]`, `timeline [--since 2h] [--by AGENT]`, `report` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--changed]`, `promote V-…` | conclude |
-| `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x`, `final V-…`, `uploader-prompt` | contest |
-| `note --kind …`, `amend ev-…`, `invalidate REF`, `manifest`, `reconcile` | maintenance |
+| `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt` | contest |
+| `note --kind …`, `amend ID --set k=v \| --retract`, `invalidate REF`, `validity [PROTO…]`, `manifest`, `reconcile`, `worktree NAME`, `selftest` | maintenance |
 
-`-q` makes `ideas`, `new`, `run`, `close` and `worktree` print only the new ID(s), for scripts: `E=$(python tools/research.py new E Q-… -q)`.
+`-q` makes `ideas`, `new`, `run`, `close` and `worktree` print only the new ID(s), for scripts:
+`E=$(python tools/research.py new E Q-… -q)`.

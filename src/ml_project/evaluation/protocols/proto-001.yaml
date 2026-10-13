@@ -1,5 +1,4 @@
-# Identity is this file's content hash. A change means a new file.
-supersedes: null
+# Identity is this file's content hash: edit it and earlier scores no longer compare; a new protocol is a new file.
 rationale: initial protocol
 task: regression                  # regression | binary | multiclass
 # classes: [neg, pos]             # classification: label order (binary: the 2nd is positive); default sorted labels
@@ -7,5 +6,4 @@ task: regression                  # regression | binary | multiclass
 metric: {blocks: [rmse], combine: mean}   # or {fn: <pkg>.evaluation.custom.my_metric}; see evaluation/metrics.py
 direction: minimize               # minimize | maximize
 split: {kind: random, n_folds: 5, seed: 0}   # random | stratified | group (key) | time | rolling (key, ...) | fn; see evaluation/splits.py
-split_key: null                   # the time or group column, if any
-submission_recipe: refit_all      # refit_all | fold
+time_key: null                    # a date column, if test rows come later than train (the validity check uses it)

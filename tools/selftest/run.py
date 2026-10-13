@@ -25,10 +25,9 @@ def main():
         "proto-fn": "task: regression\nmetric: {fn: %s.evaluation.custom.top_error}\ndirection: minimize\n"
                     "split: {fn: %s.evaluation.custom.halves}\n" % (pkgdir.name, pkgdir.name),
         "proto-roll": "task: regression\nmetric: {blocks: [mape], clip: [120, 2000]}\ndirection: minimize\n"
-                      "split: {kind: rolling, key: created, n_folds: 3, holdout_fraction: 0.3, gap: 10}\nsplit_key: created\n",
+                      "split: {kind: rolling, key: created, n_folds: 3, holdout_fraction: 0.3, gap: 10}\ntime_key: created\n",
     }.items():
-        (pkgdir / "evaluation" / "protocols" / f"{name}.yaml").write_text("supersedes: null\nrationale: selftest\n" + text
-                                                                          + "submission_recipe: refit_all\n")
+        (pkgdir / "evaluation" / "protocols" / f"{name}.yaml").write_text("rationale: selftest\n" + text)
     (pkgdir / "evaluation" / "custom.py").write_text(textwrap.dedent("""\
         import numpy as np
         def top_error(y, p):                     # a contest metric: the share of rows off by more than 500
@@ -43,24 +42,20 @@ def main():
                 time.sleep(1.5); return super().fit(df)
         """))
     (pkgdir / "evaluation" / "protocols" / "proto-001.yaml").write_text(textwrap.dedent("""\
-        supersedes: null
         rationale: selftest
         task: regression
         metric: {blocks: [mape, wmape], combine: mean, clip: [120, 2000]}
         direction: minimize
         split: {kind: time, key: created, holdout_fraction: 0.2}
-        split_key: created
-        submission_recipe: refit_all
+        time_key: created
         """))
     (pkgdir / "evaluation" / "protocols" / "proto-002.yaml").write_text(textwrap.dedent("""\
-        supersedes: null
         rationale: selftest diagnostic protocol (narrow clip, so its scores are always lower)
         task: regression
         metric: {blocks: [mape], combine: mean, clip: [1000, 1001]}
         direction: minimize
         split: {kind: time, key: created, holdout_fraction: 0.3}
-        split_key: created
-        submission_recipe: refit_all
+        time_key: created
         """))
     (repo / "research" / "project.md").write_text(textwrap.dedent("""\
         ---
@@ -71,8 +66,6 @@ def main():
           quota_window_hours: 1
           failed_submissions_count: false
           final_selection_count: 1
-          unselected_default: best_public
-          public_scale: 100
           public_noise: null
           upload:
             via: manual
@@ -257,16 +250,16 @@ def main():
     experiment(qt1, ["model=hgb", "model.max_iter=20"], "unsupported", compare=vh, changed=False)
     experiment(qt2, ["model=hgb", "model.max_iter=10"], "unsupported", compare=vh, changed=False)
     rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: `new E` refuses until an outside review", rc != 0 and "brief" in out, out)
-    rc, out = rs("brief")
-    check("brief renders the review material", rc == 0 and vh in out and "## Recent verdicts" in out, out)
+    check("stalled: `new E` refuses until an outside review", rc != 0 and "handoff --review" in out, out)
+    rc, out = rs("handoff", "--review")
+    check("handoff --review renders the review material", rc == 0 and vh in out and "## Recent verdicts" in out, out)
     rs("ideas", "--origin", "review", stdin="model | Try a random forest | intuition\n"
                                             "ensemble | Average boosted trees and kNN | own analysis\n")
     rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: review ideas without a citation are not enough", rc != 0 and "brief" in out, out)
+    check("stalled: review ideas without a citation are not enough", rc != 0 and "handoff --review" in out, out)
     rs("ideas", "--origin", "review", stdin="target/loss | Use an absolute-error loss for the shifted scale | https://example.org/writeup\n")
     rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: three review ideas are not enough", rc != 0 and "brief" in out, out)
+    check("stalled: three review ideas are not enough", rc != 0 and "handoff --review" in out, out)
     rs("ideas", "--origin", "review", stdin="data | Add a recency weight | own analysis\n")
     rc, out = rs("new", "E", qtrend, "--compare", vh)
     check("stalled: four review ideas, one cited, lift the gate", rc == 0, out)
@@ -289,10 +282,10 @@ def main():
     setting("primary_protocol", "proto-001")
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
     promoted = rc == 0; check("target/loss win promotes", promoted, out)
-    rc, out = rs("brief")
+    rc, out = rs("handoff", "--review")
     retest = out.split("## Rejected ideas whose conditions changed since")[-1].split("\n## ")[0]
-    check("brief lists the kNN loser for a retest", promoted and qk in retest, out)
-    check("brief's retest list excludes tuning", qt1 not in retest and qt2 not in retest, out)
+    check("the review lists the kNN loser for a retest", promoted and qk in retest, out)
+    check("the review's retest list excludes tuning", qt1 not in retest and qt2 not in retest, out)
     rc, st = rs("status"); check("status no longer carries a retest line", not any(l.startswith("retest") for l in st.splitlines()), st)
 
     # --- submission and quota
@@ -521,8 +514,7 @@ def main():
     check("a late result clears the withdrawal: the platform is the source of truth", rc == 0 and "withdrawal cleared" in out, out)
     rc, out = rs("uploader-prompt")
     check("uploader-prompt gives a ready prompt with the queue and its protocol", rc == 0 and "PROTOCOL.md" in out and "submit_queue" in out, out)
-    qev = next(json.loads(l)["id"] for l in log.read_text().splitlines() if l.strip().startswith("{") and '"type":"question"' in l)
-    rc, out = rs("amend", qev, "--set", "axis=nonsense", stdin="a typo")
+    rc, out = rs("amend", qc, "--set", "axis=nonsense", stdin="a typo")
     check("amend refuses a value outside a field's choices", rc != 0 and "must be one of" in out, out)
     setting("via", "manual")
 
@@ -675,6 +667,32 @@ def main():
     check("events from the worktree land in the one log, tagged with its identity",
           "An idea from the side worktree" in log.read_text() and '"by":"side/' in log.read_text(), out)
     rc, st = rs("status", cwd=wt); check("status in the worktree shows the shared best", vp in st, st)
+
+    # --- the correction cycle: amend and retract by the IDs the CLI shows; open work stays visible
+    rc, out = rs("amend", qh, "--set", "axis=ensemble", stdin="Relabel.")
+    check("amend corrects a record by the ID shown", rc == 0 and "[ensemble]" in rs("show", qh)[1], out)
+    rs("amend", qh, "--set", "axis=model", stdin="Back.")
+    nid = (re.findall(r"ev-[2-9A-Z]{8}", rs("note", "--kind", "directive", stdin="A directive the user will revoke.")[1]) or ["ev-NONEXXXX"])[0]
+    rc, out = rs("amend", nid, "--retract", stdin="The user revoked it.")
+    check("a retracted directive leaves status and handoff",
+          rc == 0 and "will revoke" not in rs("status")[1] and "will revoke" not in rs("handoff")[1], out)
+    pev = re.findall(r"promoted .*\((ev-[2-9A-Z]{8})\)", rs("show", vp)[1])
+    rc, out = rs("amend", (pev or ["ev-NONEXXXX"])[-1], "--retract", stdin="Promoted by mistake.")
+    check("retracting a promotion makes the previous best the best again", rc == 0 and f"best        {vt}" in rs("status")[1], out)
+    rc, out = rs("score", vp, "--public", "60.7", "--fix")
+    check("score --fix replaces a mistyped public score", rc == 0 and "scored 60.7" in rs("show", vp)[1], out)
+    rc, out = rs("invalidate", "Q-NONEXX", stdin="Nonsense.")
+    check("invalidate refuses what isn't a protocol, run, solution or hash", rc != 0, out)
+    rc, out = rs("invalidate", vq, stdin="Built on a buggy script.")
+    check("invalidating a solution makes it suspect", rc == 0 and vq in out.split("suspect now:")[-1], out)
+    rc, out = rs("amend", (re.findall(r"\((ev-[2-9A-Z]{8})\)", out) or ["ev-NONEXXXX"])[0], "--retract", stdin="False alarm.")
+    check("an invalidation can be undone", rc == 0 and not any(vq in l for l in rs("status")[1].splitlines() if l.startswith("suspect")), out)
+    rc, out = rs("final", vp, vt)
+    check("final refuses more nominations than the contest takes", rc != 0 and "takes 1" in out, out)
+    rc, st = rs("status")
+    check("status lists your open experiments", re.search(r"(?m)^open +\d+ experiment", st) is not None, st)
+    rc, out = rs("new", "E", qv)
+    check("new E notes an open experiment on the same question", rc == 0 and f"{qv} already has open {ev}" in out, out)
 
     # --- corrections and integrity
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)

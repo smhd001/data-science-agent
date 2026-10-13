@@ -18,6 +18,7 @@ REVIEW_IDEAS = 4                                      # ideas an outside review 
 CITATION = re.compile(r"https?://\S+|arxiv(?:\.org/abs/|:\s?)\d{4}\.\d{4,5}|\b10\.\d{4,9}/\S+", re.I)
 VERDICTS = ["supported", "unsupported", "mixed", "skip"]
 PROTECTED = {"metrics", "score", "comparison"}        # amend can never change these (the CLI computed them)
+RETRACTABLE = {"note", "promote", "withdraw", "verdict", "score", "final", "invalidate"}   # `amend ID --retract` undoes these
 
 
 def now() -> datetime:
@@ -100,7 +101,8 @@ def env_stamp() -> dict:
 # --------------------------------------------------------------------- write / read
 def append(type_: str, ref: str | None = None, **fields) -> dict:
     """One event, one write() call, leading newline so a torn line never swallows the next."""
-    ev = {"id": new_id("ev"), "t": iso(now()), "type": type_, "ref": ref, "by": agent(), "env": env_stamp(), **fields}
+    ev = {"id": new_id("ev"), "t": iso(now()), "type": type_, "ref": ref, "by": agent(),
+          **({"env": env_stamp()} if type_ == "note" else {}), **fields}      # environment notes are rechecked against env
     LOG.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
@@ -138,6 +140,7 @@ class State:
     validity: list = field(default_factory=list)
     invalid: dict = field(default_factory=dict)
     finals: list = field(default_factory=list)
+    finals_ev: str | None = None
     selftests: list = field(default_factory=list)
 
     # ---------------- entities ----------------
@@ -156,18 +159,14 @@ class State:
     # ---------------- solutions ----------------
     def suspect(self, vid) -> bool:
         s = self.solutions[vid]
-        deps = {s.get("protocol_hash"), s.get("data_hash"), s.get("run"), s.get("protocol")}
+        deps = {vid, s.get("protocol_hash"), s.get("data_hash"), s.get("run"), s.get("protocol")}
         return bool(deps & set(self.invalid))
 
     def best(self):
         for p in reversed(self.promotions):
-            if not p.get("retracted") and p["v"] in self.solutions and not self.suspect(p["v"]):
+            if p["v"] in self.solutions and not self.suspect(p["v"]):
                 return p["v"]
         return None
-
-    def last_promotion_t(self):
-        live = [p for p in self.promotions if not p.get("retracted")]
-        return live[-1]["t"] if live else None
 
     # ---------------- search ----------------
     def frontier(self):
@@ -186,7 +185,7 @@ class State:
         """(streak, began). streak = compared experiments closed since the later of the last promotion and the last
         outside review that lifted a stall; began = when the current stall started (None if not stalled). A stall is
         lifted by >= REVIEW_IDEAS ideas logged with origin `review` after it began, at least one citing a URL, arXiv id or DOI."""
-        live = [p for p in self.promotions if not p.get("retracted")]
+        live = self.promotions
         if len(live) <= 1: return [], None          # draft phase: the draft rule governs, not stagnation
         closed = sorted((e for e in self.experiments.values() if e.get("closed") and e.get("compare")), key=lambda e: e["closed_i"])
         reviews = sorted((q for q in self.questions.values() if q.get("origin") == "review"), key=lambda q: q["_i"])
@@ -203,19 +202,18 @@ class State:
 
     def retest_candidates(self):
         """Rejected ideas whose verdict predates a promotion on another axis (parameter axes excluded)."""
-        live = [p for p in self.promotions if not p.get("retracted")]
         out = []
         for q in self.questions.values():
             v = q["verdicts"][-1] if q["verdicts"] else None
             if not v or v["value"] != "unsupported" or q["axis"] in ("tuning", "postprocess"): continue
-            if any(p["_i"] > v["_i"] and p.get("axis") not in (None, q["axis"]) for p in live):
+            if any(p["_i"] > v["_i"] and p.get("axis") not in (None, q["axis"]) for p in self.promotions):
                 out.append(q["id"])
         return out
 
     def model_drafts(self):
         """Model configs actually run (succeeded runs that name one), excluding the root baseline's."""
-        live = [p for p in self.promotions if not p.get("retracted")]
-        root = self.runs.get(self.solutions[live[0]["v"]]["run"], {}).get("model") if live and live[0]["v"] in self.solutions else None
+        ps = self.promotions
+        root = self.runs.get(self.solutions[ps[0]["v"]]["run"], {}).get("model") if ps and ps[0]["v"] in self.solutions else None
         return {r["model"] for r in self.runs.values() if r.get("status") == "succeeded" and r.get("model")} - {root}
 
     # ---------------- contest ----------------
@@ -248,9 +246,10 @@ def derive() -> State:
             if e.get("retract"): retracted.add(e["target"])
             patches.setdefault(e["target"], {}).update(
                 {k: v for k, v in (e.get("set") or {}).items() if k not in PROTECTED})
-        elif e["type"] == "invalidate":
-            st.invalid[e["ref"]] = e
+    for e in events:
+        if e["type"] == "invalidate" and e["id"] not in retracted: st.invalid[e["ref"]] = e
     for i, e in enumerate(events):
+        if e["id"] in retracted: continue                     # undone with `amend ... --retract`
         e = {**e, **patches.get(e["id"], {}), "_i": i}      # _i: position in the log; timestamps are whole seconds
         t, ref = e["type"], e.get("ref")
         if t == "assign":
@@ -282,26 +281,26 @@ def derive() -> State:
         elif t == "solution":
             st.solutions[ref] = {**e, "id": ref, "submissions": [], "public": []}
         elif t == "promote":
-            st.promotions.append({**e, "retracted": e["id"] in retracted})
+            st.promotions.append(e)
         elif t == "submit":
             s = {**e}; st.submissions.append(s)
             if e["v"] in st.solutions: st.solutions[e["v"]]["submissions"].append(s)
         elif t in ("score", "upload", "withdraw"):
             s = _submission_for(st.submissions, e)
             if s is None: continue
-            if t == "withdraw": s["withdrawn"] = e["t"]
+            if t == "withdraw": s["withdrawn"], s["withdraw_ev"] = e["t"], e["id"]
             elif t == "upload" and e.get("status") == "failed": s["failed"] = e.get("message") or True
             elif t == "upload": s["uploaded_at"] = e.get("uploaded_at") or e["t"]
             else:
-                s["public"], s["public_norm"] = e["public"], e["public_norm"]
+                s["public"], s["score_ev"] = e["public"], e["id"]
                 if e.get("uploaded_at"): s["uploaded_at"] = e["uploaded_at"]
-                s.pop("withdrawn", None)            # the platform scored it: it was uploaded after all
+                s.pop("withdrawn", None); s.pop("withdraw_ev", None)   # the platform scored it: it was uploaded after all
         elif t == "note":
             st.notes.append(e)
         elif t == "validity":
             st.validity.append(e)
         elif t == "final":
-            st.finals = e["vs"]
+            st.finals, st.finals_ev = e["vs"], e["id"]
         elif t == "selftest":
             st.selftests.append(e)
     return st
