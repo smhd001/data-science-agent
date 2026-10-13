@@ -9,6 +9,7 @@ def check(name, ok, detail=""):
     RESULTS.append(ok); print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail[:160]}]" if not ok and detail else ""))
 
 def main():
+    for k in ("RESEARCH_AGENT", "RESEARCH_UNATTENDED"): os.environ.pop(k, None)   # the selftest plays its own agents and modes
     tmp = Path(tempfile.mkdtemp(prefix="selftest-")); repo = tmp / "repo"
     shutil.copytree(SRC, repo, ignore=shutil.ignore_patterns("artifacts", "log.jsonl", "__pycache__", ".git", "raw", "notes",
                                                              ".venv", "venv", ".mypy_cache", ".ruff_cache"))  # not the environment
@@ -145,9 +146,9 @@ def main():
 
     # --- Claude Code's hooks run the CLI: status after a compaction; the Stop hook only warns about time left
     cfg = json.loads((repo / ".claude" / "settings.json").read_text())
-    def hook(cmd, agent=None):               # exactly as Claude Code runs a hook command
+    def hook(cmd, agent=None, extra=None):   # exactly as Claude Code runs a hook command
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(repo), "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
-               **({"RESEARCH_AGENT": agent} if agent else {})}
+               **({"RESEARCH_AGENT": agent} if agent else {}), **(extra or {})}
         p = subprocess.run(["sh", "-c", cmd], input="{}", capture_output=True, text=True, env=env, cwd=tmp)
         return p.returncode, p.stdout
     starts = {m["matcher"]: m["hooks"][0]["command"] for m in cfg["hooks"]["SessionStart"]}
@@ -161,6 +162,10 @@ def main():
           rc == 0 and f"left on {a1} (target budget)" in msg and "decision" not in out, out)
     rc, out = hook(stop, agent="nobody")
     check("the Stop hook stays silent without such an assignment", rc == 0 and out.strip() == "", out)
+    rc, out = hook(stop, extra={"RESEARCH_UNATTENDED": "1"})
+    check("unattended, the Stop hook sends the agent back to work", rc == 0 and '"decision": "block"' in out and "use the time" in out, out)
+    rc, out = hook(stop, extra={"RESEARCH_UNATTENDED": "1"})
+    check("... at most once every 5 minutes (then it only warns)", rc == 0 and "systemMessage" in out and "block" not in out, out)
     rc, out = rs("ideas", stdin=textwrap.dedent("""\
         model | Constant median baseline
         model | Linear model draft
@@ -368,6 +373,10 @@ def main():
     sv = field(rv, "overrides") or []
     check("run --like repeats a run's overrides with yours on top and records the variant",
           rc == 0 and "model=hgb" in sv and "seed=1" in sv and field(rv, "like") == hrun, out + str(sv))
+    rc, out = rs("run", ev, "--like", hrun, "--sweep", "+model.max_iter=50", "--", "model.l2_regularization=0.1")
+    ov = field((ids(out, "R") or ["R-NONEXX"])[0], "overrides") or []
+    check("overrides get the Hydra prefix they need (++), and a sweep may give one value",
+          rc == 0 and "++model.max_iter=50" in ov and "++model.l2_regularization=0.1" in ov, out + str(ov))
     rc, out = rs("run", ev, "--like", hrun, "--", "model=knn"); sk = field((ids(out, "R") or ["R-NONEXX"])[0], "overrides") or []
     check("an override in --like replaces the original's value for the same key", "model=knn" in sk and "model=hgb" not in sk, str(sk))
     rc, out = rs("recipe", hrun)
@@ -693,6 +702,9 @@ def main():
     check("invalidating a solution makes it suspect", rc == 0 and vq in out.split("suspect now:")[-1], out)
     rc, out = rs("amend", (re.findall(r"\((ev-[2-9A-Z]{8})\)", out) or ["ev-NONEXXXX"])[0], "--retract", stdin="False alarm.")
     check("an invalidation can be undone", rc == 0 and not any(vq in l for l in rs("status")[1].splitlines() if l.startswith("suspect")), out)
+    vev = (re.findall(r"\((ev-[2-9A-Z]{8})\)", rs("verdict", qk, "--value", "supported", stdin="A verdict given by mistake.")[1]) or ["ev-NONEXXXX"])[0]
+    rs("amend", vev, "--retract", stdin="Wrong question.")
+    check("a retracted verdict leaves the review brief", "given by mistake" not in rs("handoff", "--review")[1])
     rc, out = rs("final", vp, vt)
     check("final refuses more nominations than the contest takes", rc != 0 and "takes 1" in out, out)
     rc, st = rs("status")
@@ -704,7 +716,8 @@ def main():
     rc, out = rs("promote", vh, stdin="An older solution again.")
     check("promote refuses a candidate that loses to the current best (another agent may have moved it)",
           rc != 0 and "the best moved" in out, out)
-    rs("note", "--kind", "message", stdin="Take the next upload slot.", agent="other")
+    rc, out = rs("note", "--kind", "message", stdin="Take the next upload slot. " + "Details. " * 50, agent="other")
+    check("messages between agents may run to 600 characters", rc == 0, out)
     rc, st = rs("status")
     check("status shows messages from the other agents", re.search(r"(?m)^message +\[other .*Take the next upload slot", st) is not None, st)
     check("the others line says when each agent was last active", re.search(r"others +other: A-\w+ .*last active", st) is not None, st)
@@ -716,20 +729,29 @@ def main():
     p = subprocess.run([sys.executable, "-c", f"from {pkg}.submission import build; build('preds_alt.csv', 'data/raw/sample_submission.csv', 'sub_alt.csv')"],
                        cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo / "src")})
     check("submissions match predictions to the sample by the id column's position, not its name", p.returncode == 0, p.stderr[-300:])
-    for tool in ("claude", "codex"): (fb / tool).write_text('#!/bin/sh\necho "$RESEARCH_AGENT $@"\n'); (fb / tool).chmod(0o755)
+    for tool in ("claude", "codex"): (fb / tool).write_text('#!/bin/sh\necho "$RESEARCH_AGENT $@"\necho "unattended=$RESEARCH_UNATTENDED"\n'); (fb / tool).chmod(0o755)
     fake = {**os.environ, "PATH": f"{fb}:{os.environ.get('PATH', '')}"}
     out = subprocess.run(["./launch.sh", "unattended", "codex"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh starts Codex as main/codex, unsandboxed and never asking",
           out.startswith("main/codex ") and "--sandbox danger-full-access --ask-for-approval never" in out, out)
     out = subprocess.run(["./launch.sh"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh starts Claude as main/claude with the project's settings passed explicitly",
-          out.startswith("main/claude ") and f"--settings {repo}/.claude/settings.json" in out and "--model opus" in out, out)
+          out.startswith("main/claude ") and f"--settings {repo}/.claude/settings.json" in out and "--model opus" in out
+          and "unattended=\n" in out, out)
     (repo / "prompt.txt").write_text("Work on the contest.")
     out = subprocess.run(["./launch.sh", "unattended", "codex", "--prompt", "prompt.txt"], cwd=repo, capture_output=True, text=True, env=fake).stdout
     check("launch.sh --prompt runs Codex headless (exec --json) with the prompt", out.startswith("main/codex exec --json --sandbox danger-full-access Work on"), out)
     out = subprocess.run(["./launch.sh", "unattended", "claude", "sonnet", "--prompt", "prompt.txt"], cwd=repo, capture_output=True, text=True, env=fake).stdout
-    check("launch.sh --prompt runs Claude headless in auto mode, streaming JSON",
-          out.startswith("main/claude -p Work on the contest.") and "--model sonnet --permission-mode auto --output-format stream-json" in out, out)
+    check("launch.sh --prompt runs Claude headless in auto mode, streaming JSON, marked unattended",
+          out.startswith("main/claude -p Work on the contest.") and "--model sonnet --permission-mode auto --output-format stream-json" in out
+          and "unattended=1" in out, out)
+
+    silent = subprocess.Popen([sys.executable, "tools/research.py", "note", "--kind", "message"], cwd=repo, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)   # stdin open, nothing written
+    try: rc = silent.wait(timeout=20); out = silent.stdout.read()
+    except subprocess.TimeoutExpired: silent.kill(); rc, out = None, "still waiting after 20 s"
+    silent.stdin.close()
+    check("a command whose stdin stays open and silent refuses in seconds instead of hanging", rc not in (0, None) and "required on stdin" in out, out)
 
     # --- corrections and integrity
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)

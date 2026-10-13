@@ -2,7 +2,7 @@
 contest:
   started_at: null          # "2026-09-22T00:00:00Z"
   deadline: null
-  submission_quota: null    # e.g. 3
+  submission_quota: null    # the platform's limit for the whole team, e.g. 3 (an agent's own allowance is its assignment's)
   quota_window_hours: 24
   failed_submissions_count: false
   final_selection_count: 1  # how many solutions `final` may nominate

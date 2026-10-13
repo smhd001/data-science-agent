@@ -50,13 +50,31 @@ def project() -> dict:
     return (yaml.safe_load(parts[1]) or {}) if len(parts) >= 3 else {}
 
 def stdin_text(cap=None, what="text", required=True) -> str:
-    t = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    """Free text from stdin (a heredoc). An agent's shell may give commands a stdin that stays open and silent: wait a
+    few seconds for text to start, then treat it as empty, instead of blocking until the tool's timeout."""
+    import select
+    t = ""
+    if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 3)[0]: t = sys.stdin.read().strip()
     if required and not t: fail(f"{what} required on stdin (use a quoted heredoc: <<'EOF')")
     if cap and len(t) > cap: fail(f"{what} is {len(t)} characters; the limit is {cap}. Say it shorter")
     return t
 
 def git(*args) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout
+
+def compose_fixing(overrides):
+    """(config, overrides as used): an override of a key the config lacks (`key=v`) or already has (`+key=v`) becomes
+    `++key=v`, which sets it either way, so agents needn't know Hydra's prefixes."""
+    ov = list(overrides)
+    for _ in range(len(ov) + 1):
+        try: return compose(ov), ov
+        except Exception as ex:
+            m = re.search(r"Could not override '([\w.]+)'|already at '([\w.]+)'", str(ex))
+            key = m and (m.group(1) or m.group(2))
+            i = next((i for i, o in enumerate(ov) if key and override_key(o) == key and not o.startswith("++")), None)
+            if i is None: raise
+            ov[i] = "++" + ov[i].lstrip("+")
+    raise RuntimeError("overrides could not be composed")
 
 def compose(overrides):
     sys.path.insert(0, str(ROOT / "src"))
@@ -241,7 +259,7 @@ def cmd_verdict(a):
     print(f"{a.question} -> {a.value} ({ev['id']})")
 
 def cmd_note(a):
-    text = stdin_text(None if a.kind == "directive" else CAP_SHORT, "the note")
+    text = stdin_text({"directive": None, "message": 2 * CAP_SHORT}.get(a.kind, CAP_SHORT), "the note")
     ev = append("note", None, kind=a.kind, text=text); print(f"noted ({a.kind}) {ev['id']}; retire it later: amend {ev['id']} --retract")
 
 
@@ -380,7 +398,7 @@ def cmd_run(a):
     if a.base and a.sweep: fail("--sweep varies config overrides, and --base runs take none")
     for extra in combos if len(combos) > 1 else []:   # check every combination before queueing any
         keys = {override_key(o) for o in extra}
-        try: compose([o for o in overrides if override_key(o) not in keys] + extra)
+        try: compose_fixing([o for o in overrides if override_key(o) not in keys] + extra)
         except Exception as ex: fail(f"--sweep {' '.join(extra)}: {str(ex).splitlines()[0][:200]}")
     rids = []
     for extra in combos:              # one run per combination of swept values (just one without --sweep)
@@ -394,7 +412,7 @@ def sweep_combos(sweeps) -> list[list[str]]:
     axes = []
     for sw in sweeps or []:
         k, _, vals = sw.partition("=")
-        if not k or not vals or "," not in vals: fail(f"--sweep takes key=value1,value2,...; got {sw!r}")
+        if not k or not vals: fail(f"--sweep takes key=value1,value2,...; got {sw!r}")
         axes.append([f"{k}={v.strip()}" for v in vals.split(",")])
     return [list(c) for c in itertools.product(*axes)] if axes else [[]]
 
@@ -417,7 +435,7 @@ def queue_run(st, e, a, overrides, script, like) -> str:
         if proto["hash"] != base["protocol_hash"]: fail(f"{base['protocol']} changed since {base['id']} ran; re-run it")
         data_hash = base["data_hash"]
     else:
-        cfg = compose(overrides)
+        cfg, overrides = compose_fixing(overrides)
         proto = protocol(cfg.protocol)
         manifest = load_manifest()
         ok, msg = mod("evaluation.checks").data_usage(manifest, list(cfg.data.get("files", [])))
@@ -1585,7 +1603,7 @@ def sec_search(st, p):
 
 def sec_verdicts(st, n=15):
     out = ["## Recent verdicts (newest last)"]
-    for v in [e for e in st.events if e["type"] == "verdict" and e["q"] in st.questions][-n:]:
+    for v in sorted((v for q in st.questions.values() for v in q["verdicts"]), key=lambda v: v["_i"])[-n:]:   # retracted ones are gone
         q = st.questions[v["q"]]; out.append(f"- [{q['axis']}] {q['text'][:110]} -> {v['value']}: {v.get('reason', '')[:160]}{cmp_short(v.get('comparison'))}")
     return out + [""]
 
@@ -1705,7 +1723,9 @@ def cmd_reconcile(a):
 
 def cmd__stop_hook(a):
     """Claude Code's Stop hook (.claude/settings.json): when the agent stops with more than 10 minutes left on a
-    `target` assignment, tell the user (a systemMessage). It never blocks the stop and never fails loudly."""
+    `target` assignment, say so. Attended, it tells the user (a systemMessage) and never blocks. Unattended
+    (RESEARCH_UNATTENDED, set by `launch.sh unattended`) nobody would read that, so it sends the agent back to work,
+    at most once every 5 minutes so an agent with nothing left to do can still stop. It never fails loudly."""
     try:
         st = derive(); me = agent(); asg = st.active_assignment(me); left = remaining(st)
         if not asg or asg.get("kind") != "target" or left is None or left <= 10: return
@@ -1715,7 +1735,15 @@ def cmd__stop_hook(a):
         msg = (f"Stopped with {left:.0f} min left on {asg['id']} (target budget): {n_open} open question(s)"
                + (f"; next open {nxt}" if nxt else "") + (f"; {len(live)} run(s) still queued or running" if live else "")
                + ("; stalled: run `handoff --review` for an outside review" if began else "") + ".")
-        print(json.dumps({"systemMessage": msg}), file=sys.__stdout__)
+        mark = RUNS.parent / ".stop_hook" / re.sub(r"\W", "_", me)
+        last = mark.stat().st_mtime if mark.exists() else 0
+        if os.environ.get("RESEARCH_UNATTENDED") and time.time() - last > 300:
+            mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()
+            print(json.dumps({"decision": "block", "reason": msg + " A target budget means use the time: keep going (another "
+                              "idea, a seed or blend check, preparing the final). If nothing useful is left, say why and stop again."}),
+                  file=sys.__stdout__)
+        else:
+            print(json.dumps({"systemMessage": msg}), file=sys.__stdout__)
     except Exception:
         pass
 

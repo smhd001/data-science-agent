@@ -24,6 +24,7 @@ if [ -n "$wt" ]; then
   cd "$dir"
 fi
 export RESEARCH_AGENT="${wt:-main}/$tool"
+if [ "$mode" = unattended ]; then export RESEARCH_UNATTENDED=1; else unset RESEARCH_UNATTENDED; fi   # read by the Stop hook
 [ -d .venv/bin ] && export PATH="$PWD/.venv/bin:$PATH"     # `python` is the project's environment
 if [ "$tool" = codex ]; then
   args=(--sandbox danger-full-access); [ -n "$model" ] && args+=(--model "$model")
