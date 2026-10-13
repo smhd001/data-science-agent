@@ -10,6 +10,7 @@ import numpy as np, pandas as pd
 def build(preds_path, sample_path, out_path, kind="value", classes=None, threshold=0.5):
     sample, preds = pd.read_csv(sample_path), pd.read_csv(preds_path)
     idc = sample.columns[0]
+    preds = preds.rename(columns={preds.columns[0]: idc})            # the run contract: the first column is the id
     preds = sample[[idc]].merge(preds, on=idc, how="left")          # the sample's rows, in its order
     pcols = [c for c in preds.columns if c == "pred" or c.startswith("pred_")]
     if kind == "value":

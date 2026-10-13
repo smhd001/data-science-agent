@@ -158,13 +158,16 @@ def agreement_line(st) -> str:
 
 def others_line(st) -> str:
     """Other agents sharing this log and their live assignments (their runs are listed with everyone's)."""
-    me = agent(); latest = {}
+    me = agent(); latest, seen = {}, {}
     for x in st.assignments.values():
         if x.get("by") not in (None, me): latest[x["by"]] = x
+    for e in st.events: seen[e.get("by")] = e["t"]          # an agent that stopped (a limit, a crash) goes quiet here
     out = []
     for by, x in sorted(latest.items()):
         left = minutes_left(x)
-        if left is None or left > 0: out.append(f"{by}: {x['id']} " + (f"{left:.0f} min left" if left is not None else "no time limit"))
+        if left is None or left > 0:
+            out.append(f"{by}: {x['id']} " + (f"{left:.0f} min left" if left is not None else "no time limit")
+                       + f", last active {dur((now() - parse_t(seen[by])).total_seconds())} ago")
     return "; ".join(out)
 
 def selftest_stale(st) -> bool:
@@ -468,7 +471,7 @@ def resume(a, st):
     files = json.loads((rdir / "launch.json").read_text()).get("data_files")
     if files is not None and data_identity(load_manifest(), files) != r["data_hash"]:
         fail(f"the data changed since {rid} started: start a new run")
-    for f in ("supervisor.pid", "stop.json"): (rdir / f).unlink(missing_ok=True)
+    for f in ("heartbeat", "stop.json"): (rdir / f).unlink(missing_ok=True)
     append("run_resumed", rid, **({"timeout_min": a.timeout} if a.timeout is not None else {}))
     launched([rid], a)
 
@@ -496,9 +499,12 @@ def sweep_values(a) -> set:
 # `run` queues a run and starts its supervisor: a detached process (its own session, so closing the agent's shell
 # can't end it) that waits for a slot (max_concurrent_runs, and min_free_gpu_mb if set), starts the run in its own
 # process group, enforces --timeout, honours `stop`, then scores the run and records its end, as the launching agent.
+# Liveness is a heartbeat file the supervisor touches, not a process id: agents in different sandboxes or process
+# namespaces share the disk, not their process tables.
 RUNS = ROOT / "artifacts" / "runs"
 LIVE = ("queued", "running")
 WAIT_MIN = 9                          # `wait` gives up after this by default: under a 10-minute tool-call limit
+HEARTBEAT_S, STALE_S = 2, 15          # a supervisor beats every 2 s; 15 s without a beat means it is gone
 
 def load_manifest() -> dict:
     import yaml
@@ -527,23 +533,22 @@ def alive(pid) -> bool:
     try: return open(f"/proc/{int(pid)}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError): return True
 
-def write_atomic(p: Path, text: str):
-    """Readers never see a half-written file (a pid file is read while its supervisor may be rewriting it)."""
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp"); tmp.write_text(text); tmp.replace(p)
-
-def supervisor_pid(r):
-    """The pid of the run's live supervisor, else None."""
-    f = RUNS / r["id"] / "supervisor.pid"
-    try: pid = int(f.read_text())
-    except (OSError, ValueError): return None
-    if not alive(pid): return None
-    try: return pid if r["id"] in open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore") else None
-    except OSError: return pid       # no /proc: trust the pid
+def owns(pid, rid) -> bool:
+    """Whether process pid is visibly run rid's own (its environment names the run); False when it can't be seen."""
+    try: return f"RESEARCH_RUN_ID={rid}".encode() in open(f"/proc/{int(pid)}/environ", "rb").read().split(b"\0")
+    except (OSError, TypeError, ValueError): return False
 
 def supervisor_alive(r) -> bool:
-    if supervisor_pid(r): return True
-    young = (now() - parse_t(r.get("queued_at") or r["t"])).total_seconds() < 30
-    return r["status"] == "queued" and young and not (RUNS / r["id"] / "supervisor.pid").exists()   # being spawned
+    """While the run's supervisor lives its heartbeat file stays fresh; a run just queued gets 30 s to start one."""
+    try: return time.time() - (RUNS / r["id"] / "heartbeat").stat().st_mtime < STALE_S
+    except OSError: return r["status"] == "queued" and (now() - parse_t(r.get("queued_at") or r["t"])).total_seconds() < 30
+
+def heartbeat(rdir: Path):
+    """The supervisor's heartbeat, from a thread so that slow work (scoring a big run) never makes it look dead."""
+    import threading
+    def beat():
+        while True: (rdir / "heartbeat").touch(); time.sleep(HEARTBEAT_S)
+    threading.Thread(target=beat, daemon=True).start()
 
 def spawn_supervisor(rid):
     """Start the run's supervisor in its own session and outside this process's tree (an intermediate process starts
@@ -562,7 +567,6 @@ def spawn_supervisor(rid):
             os._exit(0)
     os.close(wfd); pid = os.read(rfd, 32).decode(); os.close(rfd); os.waitpid(mid, 0)
     if not pid: fail(f"could not start the supervisor of {rid}; see artifacts/runs/{rid}/supervisor.txt, then `reconcile`")
-    write_atomic(rdir / "supervisor.pid", pid)
 
 def on_host(st, status):
     h = socket.gethostname()
@@ -571,7 +575,7 @@ def on_host(st, status):
 def queue_position(st, r) -> tuple[int, int]:
     """(supervised queued runs ahead of r, runs running) on this machine; queue order is log order."""
     ahead = [q for q in on_host(st, "queued") if q["_qi"] < r["_qi"] and supervisor_alive(q)]
-    return len(ahead), len([x for x in on_host(st, "running") if alive(x.get("pid"))])
+    return len(ahead), len([x for x in on_host(st, "running") if supervisor_alive(x)])
 
 def blocked(st, r):
     """Why queued run r can't start yet; None when it can."""
@@ -704,11 +708,9 @@ def cmd_stop(a):
     reason = stdin_text(CAP_SHORT, "a reason", required=False)
     for rid in a.runs:
         r = st.runs[rid]; rdir = RUNS / rid
-        (rdir / "stop.json").write_text(json.dumps({"by": agent(), "reason": reason}))
-        pid = supervisor_pid(r)
-        if pid: os.kill(pid, signal.SIGTERM)                 # the supervisor ends the run and records it
-        else:                                                # nothing supervises it: end it from here
-            if r["status"] == "running" and r.get("pid"): kill_group(r["pid"])
+        (rdir / "stop.json").write_text(json.dumps({"by": agent(), "reason": reason}))   # its supervisor ends the run
+        if not supervisor_alive(r):                          # nothing supervises it: end it from here
+            if r["status"] == "running" and owns(r.get("pid"), rid): kill_group(r["pid"])
             append("run_end", rid, status="stopped", error=stop_reason(rdir))
     t0 = time.time()
     while time.time() - t0 < 40:
@@ -725,8 +727,9 @@ def cmd__supervise(a):
     global SRC
     rid = a.run; rdir = RUNS / rid; L = json.loads((rdir / "launch.json").read_text())
     SRC = rdir / "snapshot" / "src"                         # score with the code the run was launched with
-    stop = []; signal.signal(signal.SIGTERM, lambda *_: stop.append(1)); signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    said = [None]
+    term = []; signal.signal(signal.SIGTERM, lambda *_: term.append(1)); signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    stopping = lambda: bool(term) or (rdir / "stop.json").exists()       # `stop` writes stop.json
+    heartbeat(rdir); said = [None]
     def say(msg):
         if msg != said[0]: print(f"{iso(now())[11:19]} {msg}", flush=True); said[0] = msg
     child = None
@@ -735,7 +738,7 @@ def cmd__supervise(a):
             with queue_lock():
                 st = derive(); r = st.runs.get(rid)
                 if not r or r["status"] != "queued": return say(f"nothing to do: the run is {r and r['status']}")
-                if stop: append("run_end", rid, status="stopped", error=stop_reason(rdir)); return say("stopped in the queue")
+                if stopping(): append("run_end", rid, status="stopped", error=stop_reason(rdir)); return say("stopped in the queue")
                 why = blocked(st, r)
                 if not why: child, t0, attempt = start(rid, rdir, L, r); break
             say(why); time.sleep(2)
@@ -744,8 +747,8 @@ def cmd__supervise(a):
         while True:
             try: rc = child.wait(timeout=1); break
             except subprocess.TimeoutExpired: pass
-            if stop or (limit and time.time() - t0 > limit):
-                end = ("stopped", stop_reason(rdir)) if stop else ("timed_out", f"timed out after {r['timeout_min']:g} min")
+            if stopping() or (limit and time.time() - t0 > limit):
+                end = ("stopped", stop_reason(rdir)) if stopping() else ("timed_out", f"timed out after {r['timeout_min']:g} min")
                 say(end[1]); kill_group(child.pid); rc = child.wait(); break
         finish(rid, rdir, L, rc, end, t0); say(f"recorded the end (exit {rc})")   # 3. score and record
     except Exception as ex:
@@ -765,7 +768,6 @@ def start(rid, rdir, L, r):
         if attempt > 1: log.write(f"\n--- attempt {attempt}: resumed (RESEARCH_RESUME=1) ---\n"); log.flush()
         child = subprocess.Popen(L["cmd"], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=True)
-    write_atomic(rdir / "supervisor.pid", str(os.getpid()))
     append("run_start", rid, pid=child.pid, progress_from=done0)       # attempts: derive counts the starts
     return child, time.time(), attempt
 
@@ -831,14 +833,37 @@ def cmp_short(cmp) -> str:
     return (f"  [{cmp['delta']:+.5f} vs {cmp['vs']}" + (f", folds {f['better']}+/{f['worse']}-" if sum(f.values()) else "")
             + (", public-only" if cmp.get("public_only") else "") + "]")
 
+def mint(st, e, runs, a):
+    """A solution from an experiment's best run: under the primary protocol if any ran under it, else under the latest
+    run's protocol (scores from different protocols don't compare)."""
+    if not runs: fail("no succeeded run to build a solution from")
+    same = ([r for r in runs if r["protocol"] == project().get("primary_protocol")]
+            or [r for r in runs if r["protocol_hash"] == runs[-1]["protocol_hash"]])
+    proto = protocol(same[-1]["protocol"])
+    scored = [r for r in same if r.get("score") is not None] or same
+    best_run = scored[0]
+    for r in scored[1:]:
+        if better(proto["direction"], r["score"], best_run["score"]): best_run = r
+    vid = new_id("V")
+    append("solution", vid, e=e["id"], parents=[e["compare"] or st.best()] if (e["compare"] or st.best()) else [],
+           run=best_run["id"], code=best_run["code"], protocol=best_run["protocol"],
+           protocol_hash=best_run["protocol_hash"], data_hash=best_run["data_hash"], score=best_run.get("score"),
+           external=a.external, pretrained=a.pretrained)
+    print(f"  minted {vid} (score {best_run.get('score')})"); ident(vid)
+
 def cmd_close(a):
     st = derive()
     e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
-    if e["closed"]: fail(f"{a.experiment} is already closed")
+    runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
+    if e["closed"]:                                   # minting later: closed without --changed, the runs still stand
+        if not a.changed: fail(f"{a.experiment} is already closed (`close {a.experiment} --changed` mints from it later)")
+        made = [v["id"] for v in st.solutions.values() if v["e"] == e["id"]]
+        if made: fail(f"{a.experiment} is closed and already minted {', '.join(made)}")
+        print(f"{e['id']} was closed; minting from its runs"); return mint(st, e, runs, a)
+    if not a.verdict: fail("close needs --verdict (supported, unsupported, mixed or skip)")
     live = [r for r in e["runs"] if st.runs[r]["status"] in LIVE]
     if live: fail(f"{', '.join(live)} still queued or running: `wait` for them, or `stop` them, before closing")
     reason = stdin_text(CAP_SHORT, "a reason for the verdict")
-    runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
     cmp = comparison(st, e, runs, project())          # the numbers are the CLI's; the reason is the agent's judgment
     ev = append("verdict", None, q=e["q"], value=a.verdict, evidence=[r["id"] for r in runs], reason=reason, e=e["id"],
                 **({"comparison": cmp} if cmp else {}))
@@ -858,23 +883,7 @@ def cmd_close(a):
     if runs and all(r.get("base") for r in runs) and axis != "postprocess":
         print(f"  note: {e['id']} only post-processed predictions (--base) but {e['q']} is on `{axis}`; "
               f"if `postprocess` fits, relabel it: amend {e['q']} --set axis=postprocess")
-    if a.changed:
-        if not runs: fail("no succeeded run to build a solution from")
-        # scores from different protocols are not comparable: mint from the primary protocol's runs if any,
-        # otherwise from the runs that share the latest run's protocol
-        same = ([r for r in runs if r["protocol"] == project().get("primary_protocol")]
-                or [r for r in runs if r["protocol_hash"] == runs[-1]["protocol_hash"]])
-        proto = protocol(same[-1]["protocol"])
-        scored = [r for r in same if r.get("score") is not None] or same
-        best_run = scored[0]
-        for r in scored[1:]:
-            if better(proto["direction"], r["score"], best_run["score"]): best_run = r
-        vid = new_id("V")
-        append("solution", vid, e=e["id"], parents=[e["compare"] or st.best()] if (e["compare"] or st.best()) else [],
-               run=best_run["id"], code=best_run["code"], protocol=best_run["protocol"],
-               protocol_hash=best_run["protocol_hash"], data_hash=best_run["data_hash"], score=best_run.get("score"),
-               external=a.external, pretrained=a.pretrained)
-        print(f"  minted {vid} (score {best_run.get('score')})"); ident(vid)
+    if a.changed: mint(st, e, runs, a)
     st = derive(); left = remaining(st)
     if left is not None: print(f"  assignment: {abs(left):.0f} min {'left' if left >= 0 else 'over'} ({st.active_assignment(agent())['kind']})")
     nxt = next_candidate(st)
@@ -897,15 +906,24 @@ def cmd_promote(a):
         c = st.solutions[e["compare"]]
         p = project(); policy = p.get("promotion_judge")
         if policy not in JUDGES: fail(f"set promotion_judge in research/project.md to one of {', '.join(JUDGES)}")
-        local, public = judge(st, v, c, p)
-        if policy == "local": deciding = [local]
-        elif policy == "public_when_scored": deciding = [public if public[0] != "unmeasured" else local]
-        else: deciding = [j for j in (local, public) if j[0] != "unmeasured"]
-        if any(j[0] == "unset" for j in deciding):
-            fail("public scores decide here: set contest.public_noise in research/project.md (the public gap between two seeds of one recipe)")
+        def decide(other):
+            local, public = judge(st, v, other, p)
+            if policy == "local": deciding = [local]
+            elif policy == "public_when_scored": deciding = [public if public[0] != "unmeasured" else local]
+            else: deciding = [j for j in (local, public) if j[0] != "unmeasured"]
+            if any(j[0] == "unset" for j in deciding):
+                fail("public scores decide here: set contest.public_noise in research/project.md (the public gap between two seeds of one recipe)")
+            return deciding, local, public
+        deciding, local, public = decide(c)
         wins = [j for j in deciding if j[0] == "win"]
         if not wins or any(j[0] == "lose" for j in deciding):
             fail(f"{v['id']} vs {c['id']} under promotion_judge={policy}: local {local[0]} ({local[1]}); public {public[0]} ({public[1]})")
+        b = st.best()                                    # another agent may have promoted since the comparison was declared
+        if b and b != c["id"]:
+            bd, bl, bp = decide(st.solutions[b])
+            if any(j[0] == "lose" for j in bd):
+                fail(f"the best moved to {b} since {e['id']} declared {c['id']}, and {v['id']} loses to it: local {bl[0]} ({bl[1]}); "
+                     f"public {bp[0]} ({bp[1]}). Compare against {b}")
         evidence = "+".join(n for n, j in (("local", local), ("public", public)) if j in wins)
     ev = append("promote", None, v=v["id"], compare=e.get("compare"), axis=None if not live else axis,
                 evidence=evidence, reason=reason)
@@ -1122,7 +1140,7 @@ AMENDABLE = {"question": {"text", "axis", "source", "origin"}, "assign": {"until
              "solution": {"external", "pretrained"}, "note": {"text", "kind"}, "verdict": {"value", "reason"},
              "score": {"uploaded_at"}}
 CHOICES = {("question", "axis"): AXES, ("question", "origin"): ["agent", "user", "review", "protocol-check"],
-           ("verdict", "value"): VERDICTS, ("note", "kind"): ["directive", "environment", "framework_issue"],
+           ("verdict", "value"): VERDICTS, ("note", "kind"): ["directive", "message", "environment", "framework_issue"],
            ("assign", "kind"): ["target", "cap"]}
 CREATED_BY = {"Q": "question", "A": "assign", "E": "experiment", "V": "solution", "R": "run_queued"}
 INSTEAD = {"run_queued": "runs are facts: `stop`, `invalidate` or run again", "run_end": "runs are facts: `invalidate` or run again",
@@ -1243,6 +1261,8 @@ def cmd_status(a):
         high = [q for q in mine if q.get("severity") == "high"]; top = (high or mine)[0]
         print(f"validity    {len(mine)} open finding(s), {len(high)} high: {top['id']} {top['text'][:90]}")
     print(f"resources   {resources_line()}")
+    for n in [n for n in st.notes if n["kind"] == "message" and n.get("by") != agent()][-3:]:
+        print("message     " + f"[{n.get('by') or '?'} {dur((now() - parse_t(n['t'])).total_seconds())} ago] " + n["text"][:110] + f"  ({n['id']})")
     for n in [n for n in st.notes if n["kind"] == "directive"][-3:]:
         print("directive   " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:110] + f"  ({n['id']})")
     envn = [n for n in st.notes if n["kind"] == "environment"]
@@ -1629,6 +1649,8 @@ def cmd_handoff(a):
     for s in st.submissions[-6:]:
         out.append(f"- {s['t'][:16]} {s['v']} " + (f"public {s['public']}" if s.get("public") is not None
                                                   else "withdrawn" if s.get("withdrawn") else "failed" if s.get("failed") else "no score yet"))
+    ms = [n for n in st.notes if n["kind"] == "message"][-10:]
+    out += ["", "## Messages between agents (newest last)"] + ([f"- {when(n['t'])} [{n.get('by') or '?'}] {n['text'][:300]} ({n['id']})" for n in ms] or ["none"])
     ds = [n for n in st.notes if n["kind"] == "directive"]
     out += ["", "## Directives (standing instructions; retire one with amend ID --retract)"] + (
         [("- " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:300] + f" ({n['id']})") for n in ds] or ["none"])
@@ -1673,7 +1695,7 @@ def cmd_reconcile(a):
         if supervisor_alive(r) or (not launch and alive(r.get("pid"))): continue     # (runs from before supervisors)
         if r["status"] == "queued" and launch:
             spawn_supervisor(rid); n += 1; print(f"{rid} was queued with no supervisor: started a new one")
-        elif r["status"] == "running" and alive(r.get("pid")):
+        elif r["status"] == "running" and owns(r.get("pid"), rid):
             print(f"{rid} still runs (pid {r['pid']}), but nothing supervises it, so nothing will score it: "
                   f"`stop {rid}`, then `run --resume {rid}`")
         else:
@@ -1698,7 +1720,8 @@ def cmd__stop_hook(a):
         pass
 
 def cmd_worktree(a):
-    """A checkout for a parallel agent: its own code branch, sharing the main checkout's log, runs, data and .venv."""
+    """A checkout for a parallel agent: its own code branch, sharing the main checkout's log, project settings, runs,
+    data and .venv."""
     main = rlog.main_root()
     if main != ROOT: fail("create worktrees from the main checkout")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", a.name): fail("a worktree name uses letters, digits and - _ .")
@@ -1714,9 +1737,10 @@ def cmd_worktree(a):
     # (excludes never touch tracked files, so the main checkout's tracked log is unaffected)
     excl = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "info" / "exclude"
     have = excl.read_text().splitlines() if excl.exists() else []
-    missing = [x for x in ("/artifacts", "/data/raw", "/.venv", "/research/log.jsonl") if x not in have]
+    missing = [x for x in ("/artifacts", "/data/raw", "/.venv", "/research/log.jsonl", "/research/project.md") if x not in have]
     if missing: excl.parent.mkdir(parents=True, exist_ok=True); excl.write_text("\n".join(have + missing) + "\n")
-    for rel, target in {"research/log.jsonl": log, "artifacts": main / "artifacts", "data/raw": main / "data" / "raw",
+    for rel, target in {"research/log.jsonl": log, "research/project.md": main / "research" / "project.md",
+                        "artifacts": main / "artifacts", "data/raw": main / "data" / "raw",
                         ".venv": main / ".venv"}.items():
         if rel == ".venv" and not target.exists(): continue
         if rel in ("artifacts", "data/raw"): target.mkdir(parents=True, exist_ok=True)
@@ -1725,12 +1749,13 @@ def cmd_worktree(a):
             if dst.resolve() == target.resolve(): continue
             dst.unlink()
         elif dst.exists():
-            if rel != "research/log.jsonl": fail(f"{dst} exists and is not a link to the main checkout; move it away first")
-            # the branch's checked-out copy of the log gives way to the shared one; git stops tracking changes to it here
+            if rel not in ("research/log.jsonl", "research/project.md"): fail(f"{dst} exists and is not a link to the main checkout; move it away first")
+            # the branch's checked-out copies of the log and project.md give way to the shared ones; git stops tracking
+            # changes to them here (the main checkout commits them)
             subprocess.run(["git", "update-index", "--skip-worktree", rel], cwd=path, capture_output=True); dst.unlink()
         dst.parent.mkdir(parents=True, exist_ok=True); dst.symlink_to(target)
-    print(f"worktree {path} (branch {a.name}): its own code; log, runs, data and .venv shared with {main}"); ident(path)
-    print(f"  start an agent there: ./launch.sh attended opus --worktree {a.name}   (or cd there and start any agent)")
+    print(f"worktree {path} (branch {a.name}): its own code; log, project.md, runs, data and .venv shared with {main}"); ident(path)
+    print(f"  start an agent there: ./launch.sh attended claude --worktree {a.name}   (or codex)")
 
 def cmd_selftest(a):
     h = tools_hash()
@@ -1764,7 +1789,7 @@ def main():
     x = sp.add_parser("stop", help="stop queued or running runs (a reason on stdin is optional)"); x.add_argument("runs", nargs="+")
     x = sp.add_parser("_supervise", help=argparse.SUPPRESS); x.add_argument("run")
     sp.add_parser("_stop_hook", help=argparse.SUPPRESS)
-    x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", required=True, choices=VERDICTS)
+    x = sp.add_parser("close"); x.add_argument("experiment"); x.add_argument("--verdict", choices=VERDICTS)
     x.add_argument("-q", "--quiet", action="store_true", help="print only the minted solution ID")
     x.add_argument("--changed", action="store_true"); x.add_argument("--external", action="store_true"); x.add_argument("--pretrained", action="store_true")
     x = sp.add_parser("verdict"); x.add_argument("question"); x.add_argument("--value", required=True, choices=VERDICTS)
@@ -1778,7 +1803,8 @@ def main():
     x = sp.add_parser("score"); x.add_argument("solution"); x.add_argument("--public", type=float, required=True)
     x.add_argument("--fix", action="store_true", help="replace the solution's latest public score (a typo)")
     x = sp.add_parser("final"); x.add_argument("solutions", nargs="+")
-    x = sp.add_parser("note"); x.add_argument("--kind", required=True, choices=["directive", "environment", "framework_issue"])
+    x = sp.add_parser("note", help="directive (the user's standing instruction), message (to the other agents), environment, framework_issue")
+    x.add_argument("--kind", required=True, choices=["directive", "message", "environment", "framework_issue"])
     x = sp.add_parser("amend", help="correct (--set) or undo (--retract) a record, by the ID shown")
     x.add_argument("event", metavar="ID"); x.add_argument("--set", nargs="*", metavar="KEY=VALUE"); x.add_argument("--retract", action="store_true")
     x = sp.add_parser("invalidate"); x.add_argument("ref")

@@ -10,7 +10,8 @@ def check(name, ok, detail=""):
 
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="selftest-")); repo = tmp / "repo"
-    shutil.copytree(SRC, repo, ignore=shutil.ignore_patterns("artifacts", "log.jsonl", "__pycache__", ".git", "raw", "notes"))
+    shutil.copytree(SRC, repo, ignore=shutil.ignore_patterns("artifacts", "log.jsonl", "__pycache__", ".git", "raw", "notes",
+                                                             ".venv", "venv", ".mypy_cache", ".ruff_cache"))  # not the environment
     for d in ("artifacts/runs", "artifacts/submissions", "research/notes", "data/raw"): (repo / d).mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(Path(__file__).parent)); import make_data; make_data.make(repo / "data" / "raw")
     pkgdir = next((repo / "src").glob("*/train.py")).parent
@@ -625,14 +626,17 @@ def main():
     setting("max_concurrent_runs", 1)
     rs1, _, _ = launch(esl, "--script", stdin=slow); until(lambda: done(rs1) == 1, 30)
     rq, _, _ = launch(esl, "--script", stdin=median)
-    qsup = int((RUNS / rq / "supervisor.pid").read_text()); os.kill(qsup, signal.SIGKILL); until(lambda: not running(qsup), 10)
-    rc, st = rs("status")
-    check("status flags a queued run that nothing supervises", re.search(rf"(?m)^queued +{rq} .*reconcile", st) is not None, st)
+    def supervisor_of(rid):                  # found by its command line: the record keeps no supervisor pids
+        out = subprocess.run(["pgrep", "-f", f"_supervise {rid}"], capture_output=True, text=True).stdout.split()
+        return int(out[0]) if out else -1
+    flagged = lambda rid: until(lambda: re.search(rf"(?m)^\w+ +{rid} .*nothing supervises", rs("status")[1]) is not None, 45)
+    qsup = supervisor_of(rq); os.kill(qsup, signal.SIGKILL); until(lambda: not running(qsup), 10)
+    check("once a supervisor's heartbeat stops, status flags its queued run", flagged(rq))
     rc, out = rs("reconcile")
     check("reconcile gives a queued run a new supervisor", f"{rq} was queued with no supervisor" in out, out)
-    sup, pid = int((RUNS / rs1 / "supervisor.pid").read_text()), events("run_start", rs1)[0]["pid"]
+    sup, pid = supervisor_of(rs1), events("run_start", rs1)[0]["pid"]
     os.kill(sup, signal.SIGKILL); os.killpg(pid, signal.SIGKILL)       # a crash: both go without a word
-    until(lambda: not running(sup) and not running(pid), 10)
+    until(lambda: not running(sup) and not running(pid), 10); flagged(rs1)
     rc, out = rs("reconcile")
     check("reconcile marks a run whose processes are gone failed, and offers to resume it",
           f"{rs1} was not running: marked failed" in out and f"run --resume {rs1}" in out, out)
@@ -667,6 +671,8 @@ def main():
     check("events from the worktree land in the one log, tagged with its identity",
           "An idea from the side worktree" in log.read_text() and '"by":"side/' in log.read_text(), out)
     rc, st = rs("status", cwd=wt); check("status in the worktree shows the shared best", vp in st, st)
+    check("the worktree shares research/project.md: one set of judge and contest settings",
+          (wt / "research" / "project.md").resolve() == pm.resolve())
 
     # --- the correction cycle: amend and retract by the IDs the CLI shows; open work stays visible
     rc, out = rs("amend", qh, "--set", "axis=ensemble", stdin="Relabel.")
@@ -693,6 +699,31 @@ def main():
     check("status lists your open experiments", re.search(r"(?m)^open +\d+ experiment", st) is not None, st)
     rc, out = rs("new", "E", qv)
     check("new E notes an open experiment on the same question", rc == 0 and f"{qv} already has open {ev}" in out, out)
+
+    # --- several agents: promotions against the current best, messages, last activity; the launcher; small fixes
+    rc, out = rs("promote", vh, stdin="An older solution again.")
+    check("promote refuses a candidate that loses to the current best (another agent may have moved it)",
+          rc != 0 and "the best moved" in out, out)
+    rs("note", "--kind", "message", stdin="Take the next upload slot.", agent="other")
+    rc, st = rs("status")
+    check("status shows messages from the other agents", re.search(r"(?m)^message +\[other .*Take the next upload slot", st) is not None, st)
+    check("the others line says when each agent was last active", re.search(r"others +other: A-\w+ .*last active", st) is not None, st)
+    rc, out = rs("close", ecx, "--changed")
+    check("close --changed mints later from an experiment closed without it", rc == 0 and "minted V-" in out, out)
+    rc, out = rs("close", ecx, "--changed")
+    check("... once", rc != 0 and "already minted" in out, out)
+    (repo / "preds_alt.csv").write_text("row,pred\n" + "".join(f"{i},1.0\n" for i in pd.read_csv(repo / "data/raw/sample_submission.csv")["id"]))
+    p = subprocess.run([sys.executable, "-c", f"from {pkg}.submission import build; build('preds_alt.csv', 'data/raw/sample_submission.csv', 'sub_alt.csv')"],
+                       cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo / "src")})
+    check("submissions match predictions to the sample by the id column's position, not its name", p.returncode == 0, p.stderr[-300:])
+    for tool in ("claude", "codex"): (fb / tool).write_text('#!/bin/sh\necho "$RESEARCH_AGENT $@"\n'); (fb / tool).chmod(0o755)
+    fake = {**os.environ, "PATH": f"{fb}:{os.environ.get('PATH', '')}"}
+    out = subprocess.run(["./launch.sh", "unattended", "codex"], cwd=repo, capture_output=True, text=True, env=fake).stdout
+    check("launch.sh starts Codex as main/codex, unsandboxed and never asking",
+          out.startswith("main/codex ") and "--sandbox danger-full-access --ask-for-approval never" in out, out)
+    out = subprocess.run(["./launch.sh"], cwd=repo, capture_output=True, text=True, env=fake).stdout
+    check("launch.sh starts Claude as main/claude with the project's settings passed explicitly",
+          out.startswith("main/claude ") and f"--settings {repo}/.claude/settings.json" in out and "--model opus" in out, out)
 
     # --- corrections and integrity
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)

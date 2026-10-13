@@ -4,7 +4,7 @@
 uv venv && uv pip install -e .            # or: python -m venv .venv && pip install -e .
 python tools/research.py selftest          # ~4 minutes; must pass before anything else
 ./launch.sh                                # attended session;  ./launch.sh unattended  for overnight work
-./launch.sh attended opus --worktree b     # a second agent in ../<repo>-b: own code branch, shared log, runs and data
+./launch.sh attended codex --worktree b    # a second agent (Codex) in ../<repo>-b: own code branch, shared record
 ```
 
 The bootstrap and resume prompts are in the framework specification. `ml_project` is a placeholder
