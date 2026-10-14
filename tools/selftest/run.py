@@ -591,6 +591,10 @@ def main():
     rc, st = rs("status")
     check("status shows a running run's progress and ETA, and the queue",
           re.search(rf"(?m)^running +{r1} .*step 1/4, ETA", st) is not None and re.search(rf"(?m)^queued +{r2} ", st) is not None, st)
+    check("status estimates how long the queued runs will take", re.search(r"(?m)^queue +2 queued: about \d", st) is not None, st)
+    t1 = time.time(); rc, out = rs("run", esl, "--base", base_run, "--script", stdin=scale_test)
+    check("a post-processing run (--base) has its own lane: it runs at once, though trainings fill the slots and wait",
+          rc == 0 and " succeeded" in out and time.time() - t1 < 60 and not events("run_end", r1), out)
     rc, out = rs("wait", r1, "--timeout", "0.05")
     check("`wait --timeout` gives up, saying the run goes on and how far it is", rc == 3 and "still going" in out and "step 1/4" in out, out)
     rc, out = rs("close", esl, "--verdict", "skip", stdin="Not yet.")

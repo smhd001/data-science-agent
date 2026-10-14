@@ -77,7 +77,9 @@ command and your session. `wait [R-…]` (default: your runs) waits until they e
 start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
 `run … --wait` is `run`, then `wait`.
 `max_concurrent_runs` runs go at once on this machine (all agents together); the rest wait, each agent's in the order
-queued and the agents taking turns. Each run gets every core, shared when runs overlap. A queued run also waits until
+queued and the agents taking turns. Post-processing runs (`--base`) have a lane of their own with as many slots again,
+so a blend never waits behind trainings. `status` estimates how long the queued trainings will take, and it and `run`
+warn when that outlasts your assignment: `stop` what matters least. Each run gets every core, shared when runs overlap. A queued run also waits until
 its memory fits (on by default): what is available, less what it is expected to take at its peak (its earlier
 attempt, the run it repeats with `--like`, or recent runs of the same model or script) and what the running runs are
 expected to add, must leave `min_free_ram_mb` (`auto`: 10% of the machine's memory, at least 2000 MB). If set, it also

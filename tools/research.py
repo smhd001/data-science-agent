@@ -517,6 +517,8 @@ def launched(rids, a):
         print(f"{rid} launched" + (f" ({label})" if label else "")
               + (f", queued: {running} running, {ahead} ahead of it (max_concurrent_runs {cap})" if ahead or running >= cap else ""))
     print(("They run" if len(rids) > 1 else "It runs") + " in the background and outlive this command and this session.")
+    qline = queue_line(derive())
+    if qline and "more than fits" in qline: print(f"  warning: the queue holds {qline}")
     if a.wait: sys.exit(wait_for(rids, WAIT_MIN))
     print(f"  wait:  python tools/research.py wait {' '.join(rids)}   (up to {WAIT_MIN} min; `wait --timeout 0` waits "
           "to the end: start that as a background command)")
@@ -611,16 +613,23 @@ def on_host(st, status):
     h = socket.gethostname()
     return [r for r in st.runs.values() if r["status"] == status and r.get("host") == h]
 
+def fast(r) -> bool:
+    """A post-processing run (--base): it only reads earlier runs' predictions, so it has a lane of its own."""
+    return bool(r.get("base"))
+
 def queue_position(st, r) -> tuple[int, int]:
-    """(supervised queued runs ahead of r, runs running) on this machine. Runs evicted for memory go first; then the
-    agents take turns: each agent's runs in the order it queued them, the next turn going to the agent with the fewest
-    runs going, then to the one whose last run started longest ago, so one agent's sweep doesn't hold up another's."""
-    h = socket.gethostname(); running = [x for x in on_host(st, "running") if supervisor_alive(x)]
+    """(supervised queued runs ahead of r, runs running) in r's lane on this machine. Post-processing runs (--base) have
+    their own lane, with its own max_concurrent_runs slots, so a blend that takes seconds never waits behind trainings.
+    Runs evicted for memory go first; then the agents take turns: each agent's runs in the order it queued them, the
+    next turn going to the agent with the fewest runs going, then to the one whose last run started longest ago, so one
+    agent's sweep doesn't hold up another's."""
+    h = socket.gethostname(); running = [x for x in on_host(st, "running") if supervisor_alive(x) and fast(x) == fast(r)]
     load, last, queues = {}, {}, {}
     for x in running: load[x.get("by")] = load.get(x.get("by"), 0) + 1
     for x in st.runs.values():
         if x.get("host") == h and x.get("started_i") is not None: last[x.get("by")] = max(last.get(x.get("by"), -1), x["started_i"])
-    for q in sorted((q for q in on_host(st, "queued") if supervisor_alive(q) or q["id"] == r["id"]), key=lambda q: q["_qi"]):
+    for q in sorted((q for q in on_host(st, "queued") if (supervisor_alive(q) or q["id"] == r["id"]) and fast(q) == fast(r)),
+                    key=lambda q: q["_qi"]):
         queues.setdefault(q.get("by"), []).append(q)
     evicted = lambda q: q.get("evicted_at") is not None and q.get("evicted_at") == q.get("queued_at")
     order, turn = [], 1 << 40
@@ -628,6 +637,35 @@ def queue_position(st, r) -> tuple[int, int]:
         a = min((b for b in queues if queues[b]), key=lambda b: (not evicted(queues[b][0]), load.get(b, 0), last.get(b, -1), queues[b][0]["_qi"]))
         order.append(queues[a].pop(0)["id"]); load[a] = load.get(a, 0) + 1; turn += 1; last[a] = turn
     return order.index(r["id"]) if r["id"] in order else len(order), len(running)
+
+def run_seconds(st, r):
+    """How long run r is expected to take, in seconds: the run it repeats (--like), else the median of the last three
+    succeeded runs of its kind (the same model, or the same script), else of the last ten in its lane; None without
+    history."""
+    sec = lambda x: (x.get("resources") or {}).get("seconds")
+    like = st.runs.get(r.get("like") or "") or {}
+    if sec(like): return sec(like)
+    done = sorted((x for x in st.runs.values() if x["status"] == "succeeded" and sec(x) and x.get("host") == r.get("host")),
+                  key=lambda x: x.get("ended") or "")
+    kind = lambda x: x.get("script_hash") or x.get("model")
+    for pool in ([x for x in done if kind(x) and kind(x) == kind(r)][-3:], [x for x in done if fast(x) == fast(r)][-10:]):
+        if pool: return sorted(sec(x) for x in pool)[len(pool) // 2]
+    return None
+
+def queue_line(st):
+    """How long the queued trainings will take at max_concurrent_runs (from run_seconds, less what the running ones have
+    done), and whether that outlasts the caller's assignment; None with nothing queued."""
+    cap = project().get("max_concurrent_runs", 1)
+    q = [x for x in on_host(st, "queued") if supervisor_alive(x) and not fast(x)]
+    if not q: return None
+    run = [x for x in on_host(st, "running") if supervisor_alive(x) and not fast(x)]
+    est = [run_seconds(st, x) for x in q]; known = [e for e in est if e]
+    if not known: return f"{len(q)} queued; no finished run yet to say how long they take"
+    total = sum(e or sorted(known)[len(known) // 2] for e in est)
+    total += sum(max(0, (run_seconds(st, x) or 0) - (now() - parse_t(x["started"])).total_seconds()) for x in run)
+    secs = total / max(1, cap); left = remaining(st)
+    return (f"{len(q)} queued: about {dur(secs)} at {cap} at a time" + (
+        f"; your assignment ends in {dur(left * 60)}: more than fits, `stop` what matters least" if left is not None and secs > left * 60 else ""))
 
 PAGE_MB = os.sysconf("SC_PAGE_SIZE") / 2 ** 20
 
@@ -1397,6 +1435,8 @@ def cmd_status(a):
     if c.get("deadline") and c.get("started_at"):
         s0, d0 = parse_t(c["started_at"]), parse_t(c["deadline"])
         if now() >= s0 + 0.9 * (d0 - s0) and not st.finals: print("final       90% of contest time elapsed: nominate with `final V-...`")
+    qline = queue_line(st)
+    if qline: print(f"queue       {qline}")
     for r in sorted((r for r in st.runs.values() if r["status"] in LIVE), key=lambda r: (r["status"] != "running", r["_qi"] if "_qi" in r else 0)):
         print(f"{r['status']:12s}{live_line(r)}")
     mine = [e for e in st.experiments.values() if not e["closed"] and e.get("by") in (None, agent())]
