@@ -4,6 +4,8 @@ progress(done, total) rewrites progress.json, from which `research.py status` an
 save(name, ...) keeps a finished step's arrays; after `research.py run --resume R-...` the run starts again in the
 same folder with RESEARCH_RESUME=1, and load(name) returns what an earlier attempt saved (None for a fresh run), so
 the code skips that step. Save only what a step produces, under a name that identifies the step (e.g. "fold2").
+Seed each step from its own index (e.g. seed + step), not from random state the earlier steps leave behind: a resumed
+attempt skips those steps and should still draw what an uninterrupted run would.
 """
 import json, os
 from pathlib import Path

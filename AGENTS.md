@@ -116,6 +116,8 @@ uploads, then `score`. `command` / `kaggle`: `submit` uploads and records the sc
 the file (scheduled for the next free slot) for an uploader agent (`uploader-prompt` gives its prompt), and
 `collect --wait MIN` records results; while `artifacts/submit_queue/STOP` exists the uploader uploads nothing.
 `submit` refuses predictions identical to an earlier submission unless `--again`.
+Name your pick with `final V-…` once you have submitted, and again whenever it changes: a session can end without
+warning (a usage limit, a crash), and the record should still say what you would choose.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
 next open question — keep going while time remains and the frontier has candidates.
 

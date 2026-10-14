@@ -299,7 +299,8 @@ def main():
     best = vt if promoted else vh
     shutil.rmtree(repo / "artifacts" / "submissions")
     rc, out = rs("submit", best, "--check"); check("submit --check passes, creating its folder", rc == 0, out)
-    rs("submit", best); rs("score", best, "--public", "62.5")
+    rc, out = rs("submit", best); rs("score", best, "--public", "62.5")
+    check("submit, with no final pick named, says to name one now", rc == 0 and "no final pick named yet" in out, out)
     rs("submit", vh); rc, out = rs("score", vh, "--public", "64.0")
     rc, st = rs("status"); check("agreement is derived from declared comparisons", "local better: public agreed 1 of 1" in st, st)
     rc, out = rs("submit", best); check("quota / submission budget enforced", rc != 0, out)

@@ -51,16 +51,18 @@ def main(argv):
     def guess(feats, model, frame):
         return predict(model, feats.transform(frame), task, len(classes or [])).reshape(len(frame), width)
     steps = len(pairs) + 1                                 # fits: one per fold, then the refit
+    def reseed(step):        # each fit draws from its own seed: a resumed run that skips finished folds draws the same
+        random.seed(seed + step); np.random.seed(seed + step)   # numbers an uninterrupted one would
     for k, (tr, va) in enumerate(pairs):
         saved = checkpoint.load(f"fold{k}")
         if saved is not None and saved["oof"].shape == oof[va].shape:
             oof[va] = saved["oof"]; print(f"fold {k}: restored from checkpoint")
         else:
-            feats, model = fit(tr)
+            reseed(k); feats, model = fit(tr)
             oof[va] = guess(feats, model, train[va]); checkpoint.save(f"fold{k}", oof=oof[va])
             del feats, model                               # free this fold's model before the next one is fitted
         checkpoint.progress(k + 1, steps, "fit")
-    feats, model = fit(np.ones(len(train), bool))          # test predictions: refit on all training rows
+    reseed(len(pairs)); feats, model = fit(np.ones(len(train), bool))   # test predictions: refit on all training rows
     test_pred = guess(feats, model, test); checkpoint.progress(steps, steps, "fit")
 
     cols = ["pred"] if width == 1 else [f"pred_{c}" for c in classes]

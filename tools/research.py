@@ -681,7 +681,9 @@ def blocked(st, r):
     """Why queued run r can't start yet; None when it can. Runs start in queue order."""
     p = project(); cap = p.get("max_concurrent_runs", 1)
     ahead, running = queue_position(st, r)
-    if ahead: return f"waiting in line: {ahead} queued ahead (agents take turns), {running} running"
+    if ahead:
+        turns = len({q.get("by") for q in on_host(st, "queued") if supervisor_alive(q)}) > 1
+        return f"waiting in line: {ahead} queued ahead" + (" (agents take turns)" if turns else "") + f", {running} running"
     if running >= cap: return f"waiting for a slot: {running} running (max_concurrent_runs {cap})"
     live = [x for x in on_host(st, "running") if supervisor_alive(x)]
     solo = next((x["id"] for x in live if x.get("alone")), None)
@@ -1199,12 +1201,16 @@ def cmd_submit(a):
     ev = append("submit", None, v=v["id"], file=str(out.relative_to(ROOT)) if out.is_relative_to(ROOT) else str(out),
                 content_hash=ch, assignment=asg["id"], via=via, **({"not_before": not_before} if not_before else {}))
     if via == "manual":
-        print(f"recorded submission of {v['id']}: upload {out.name}, then `score {v['id']} --public <x>`"); return
-    name = enqueue(ev, out, not_before)
-    if via == "queue":
-        print(f"queued {name} for the uploader ({'at ' + not_before + ' UTC' if not_before else 'due now'}); "
-              "`collect --wait MIN` records its result"); return
-    run_adapter(name, up); collect_results()
+        print(f"recorded submission of {v['id']}: upload {out.name}, then `score {v['id']} --public <x>`")
+    else:
+        name = enqueue(ev, out, not_before)
+        if via == "queue":
+            print(f"queued {name} for the uploader ({'at ' + not_before + ' UTC' if not_before else 'due now'}); "
+                  "`collect --wait MIN` records its result")
+        else: run_adapter(name, up); collect_results()
+    if not st.finals:
+        print("  no final pick named yet: `final V-…` records yours now (name it again when it changes), so the record "
+              "holds it even if your session ends without warning")
 
 def cmd_collect(a):
     """Record uploader results; with --wait, first wait (bounded) for one to arrive."""
