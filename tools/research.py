@@ -1773,7 +1773,8 @@ def review_brief(st, p):
     out = ["# Review brief", "",
            "You are reviewing a machine-learning contest search with fresh eyes. Critique the current approach: what does "
            "it assume, what has not been tried, which rejected ideas deserve another look. Then search how others solved "
-           "similar problems. Return new ideas, one per line, as `axis | question | source` (axis one of "
+           "similar problems, within the contest's rules on outside material (some forbid looking up the data's origin or "
+           "solutions to it). Return new ideas, one per line, as `axis | question | source` (axis one of "
            + ", ".join(AXES) + "); give a URL, arXiv id or DOI as the source of any idea from outside.", ""]
     out += sec_task() + sec_best(st) + sec_judge(p) + sec_search(st, p) + sec_verdicts(st)
     out += ["## Rejected ideas whose conditions changed since"]
