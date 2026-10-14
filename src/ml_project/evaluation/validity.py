@@ -26,6 +26,8 @@ def _frame(a, b, cols):
 
 def _separability(a, b, cols):
     x, y = _frame(a, b, cols)
+    x = x.loc[:, x.notna().any().to_numpy()]      # an entirely empty column says nothing, and breaks HGB's binning
+    if x.shape[1] == 0: return 0.5
     p = cross_val_predict(HistGradientBoostingClassifier(max_iter=60), x, y, cv=3, method="predict_proba")[:, 1]
     return round(float(roc_auc_score(y, p)), 3)
 

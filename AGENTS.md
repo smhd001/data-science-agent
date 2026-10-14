@@ -98,9 +98,12 @@ Each agent works in its own checkout: `./launch.sh attended claude --worktree NA
 (another tool: `python tools/research.py worktree NAME`, then start it in `../<repo>-NAME` with
 `RESEARCH_AGENT=NAME/<tool>`). The log, `research/project.md`, runs, data and `.venv` are shared; code is per
 branch. `status` shows your assignment and a line for the others (with when each was last active); the submission
-quota is shared. Talk to the other agents with `note --kind message` (it shows in their `status` and `handoff`);
-directives are the user's standing instructions, not messages. Merge another agent's code with git when you want it;
-remove a finished checkout with `git worktree remove ../<repo>-NAME`.
+quota is shared. Talk to the other agents with `note --kind message` (it shows in their `status` and `handoff`): for what
+the record doesn't carry, such as what you take on, a request or a warning. Results are in the record already
+(`timeline`, `show`), and every message lengthens what the others read. `show ev-…` prints a shortened message in full.
+Directives are the user's standing instructions, not messages. Merge another agent's code with
+`python tools/research.py merge BRANCH` when you want it: in a worktree a plain `git merge` stops at the shared log.
+Remove a finished checkout with `git worktree remove ../<repo>-NAME`.
 In a sandbox that ends background processes with the command that started them, keep runs in the foreground:
 `run … --wait`, or a `wait --timeout 0` that outlives them.
 
@@ -142,7 +145,7 @@ next open question — keep going while time remains and the frontier has candid
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--mint]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt` | contest |
-| `note --kind directive\|message\|environment\|framework_issue`, `amend ID --set k=v \| --retract`, `invalidate REF`, `validity [PROTO…]`, `manifest`, `reconcile`, `worktree NAME`, `selftest` | maintenance |
+| `note --kind directive\|message\|environment\|framework_issue`, `amend ID --set k=v \| --retract`, `invalidate REF`, `validity [PROTO…]`, `manifest`, `reconcile`, `worktree NAME`, `merge BRANCH`, `selftest` | maintenance |
 
 `-q` makes `ideas`, `new`, `run`, `close` and `worktree` print only the new ID(s), for scripts:
 `E=$(python tools/research.py new E Q-… -q)`.

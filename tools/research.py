@@ -749,6 +749,8 @@ def evict_for_memory(rid, peak):
     ram, avail = _RAM[1], ram_available_mb()
     if not ram or avail is None or avail >= ram / 2: return None
     with queue_lock():                           # one decision at a time, and none while the last eviction frees memory
+        ram = ram_reserve(project()); _RAM[:] = [time.time(), ram]        # the setting now, not as cached: it may have
+        if not ram or avail >= ram / 2: return None                       # been relaxed since (a contest agent's fix)
         st = derive(); live = [x for x in on_host(st, "running") if supervisor_alive(x)]
         if len(live) < 2 or any((now() - parse_t(x["evicted_at"])).total_seconds() < 10 for x in st.runs.values() if x.get("evicted_at")):
             return None
@@ -1452,7 +1454,8 @@ def cmd_status(a):
         print(f"validity    {len(mine)} open finding(s), {len(high)} high: {top['id']} {top['text'][:90]}")
     print(f"resources   {resources_line()}")
     for n in [n for n in st.notes if n["kind"] == "message" and n.get("by") != agent()][-3:]:
-        print("message     " + f"[{n.get('by') or '?'} {dur((now() - parse_t(n['t'])).total_seconds())} ago] " + n["text"][:110] + f"  ({n['id']})")
+        print("message     " + f"[{n.get('by') or '?'} {dur((now() - parse_t(n['t'])).total_seconds())} ago] " + n["text"][:110]
+              + ("…" if len(n["text"]) > 110 else "") + f"  ({n['id']}" + (": `show` it for the rest)" if len(n["text"]) > 110 else ")"))
     for n in [n for n in st.notes if n["kind"] == "directive"][-3:]:
         print("directive   " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:110] + f"  ({n['id']})")
     envn = [n for n in st.notes if n["kind"] == "environment"]
@@ -1602,9 +1605,22 @@ def show_proto(st, pid):
         print(f"  validity: holdout-vs-test AUC {adv.get('protocol')}, random-vs-test {adv.get('random')}; "
               f"{len(fs)} findings ({sum(x['severity'] == 'high' for x in fs)} high)  (`validity {pid}` for the details)")
 
+def show_event(st, eid):
+    """Any event by its ev- ID, in full: a note's or message's whole text (status and handoff shorten them), a verdict,
+    a promotion, a submission, with amendments applied."""
+    e = next((x for x in st.events if x["id"] == eid), None) or fail(f"unknown id {eid}")
+    am = [x for x in st.events if x["type"] == "amend" and x.get("target") == eid]
+    for x in am: e = {**e, **{k: v for k, v in (x.get("set") or {}).items() if k not in rlog.PROTECTED}}
+    print(f"{eid}  {e['type']}" + (f" [{e['kind']}]" if e.get("kind") else "") + f"  {when(e['t'])}  by {e.get('by') or '?'}"
+          + (f"  on {e['ref']}" if e.get("ref") else "") + ("  (retracted)" if any(x.get("retract") for x in am) else ""))
+    if e.get("text"): print("  " + e["text"].replace("\n", "\n  "))
+    for k, v in e.items():
+        if k not in ("id", "t", "type", "by", "ref", "text", "kind", "env"): print(f"  {k}: {json.dumps(v, default=str)[:600]}")
+
 def cmd_show(a):
     st = derive(); i = a.id
     if i.startswith("proto-") and protocol_path(i).exists(): return show_proto(st, i)
+    if i.startswith("ev-"): return show_event(st, i)
     ent = (st.questions.get(i) or st.experiments.get(i) or st.runs.get(i) or st.solutions.get(i) or st.assignments.get(i))
     if not ent: fail(f"unknown id {i}")
     if a.raw:                         # the stored fields, for questions about what the log holds
@@ -1861,7 +1877,7 @@ def cmd_handoff(a):
         out.append(f"- {s['t'][:16]} {s['v']} " + (f"public {s['public']}" if s.get("public") is not None
                                                   else "withdrawn" if s.get("withdrawn") else "failed" if s.get("failed") else "no score yet"))
     ms = [n for n in st.notes if n["kind"] == "message"][-10:]
-    out += ["", "## Messages between agents (newest last)"] + ([f"- {when(n['t'])} [{n.get('by') or '?'}] {n['text'][:300]} ({n['id']})" for n in ms] or ["none"])
+    out += ["", "## Messages between agents (newest last)"] + ([f"- {when(n['t'])} [{n.get('by') or '?'}] {n['text'][:300]}{'…' if len(n['text']) > 300 else ''} ({n['id']})" for n in ms] or ["none"])
     ds = [n for n in st.notes if n["kind"] == "directive"]
     out += ["", "## Directives (standing instructions; retire one with amend ID --retract)"] + (
         [("- " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:300] + f" ({n['id']})") for n in ds] or ["none"])
@@ -1954,6 +1970,15 @@ def cmd_worktree(a):
         branch = ([a.name] if git("branch", "--list", a.name).strip() else ["-b", a.name])
         r = subprocess.run(["git", "worktree", "add", str(path), *branch], cwd=main, capture_output=True, text=True)
         if r.returncode: fail("git worktree add failed: " + r.stderr.strip()[-300:])
+    link_shared(path, main)
+    print(f"worktree {path} (branch {a.name}): its own code; log, project.md, runs, data and .venv shared with {main}"); ident(path)
+    print(f"  start an agent there: ./launch.sh attended claude --worktree {a.name}   (or codex)")
+
+SHARED_FILES = ("research/log.jsonl", "research/project.md")
+
+def link_shared(path: Path, main: Path):
+    """Link a worktree's shared paths to the main checkout's: the log, project.md, runs, data and .venv."""
+    log = main / "research" / "log.jsonl"
     # the shared paths are links inside the worktree; keep them out of git whatever the project's .gitignore says
     # (excludes never touch tracked files, so the main checkout's tracked log is unaffected)
     excl = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "info" / "exclude"
@@ -1975,8 +2000,21 @@ def cmd_worktree(a):
             # changes to them here (the main checkout commits them)
             subprocess.run(["git", "update-index", "--skip-worktree", rel], cwd=path, capture_output=True); dst.unlink()
         dst.parent.mkdir(parents=True, exist_ok=True); dst.symlink_to(target)
-    print(f"worktree {path} (branch {a.name}): its own code; log, project.md, runs, data and .venv shared with {main}"); ident(path)
-    print(f"  start an agent there: ./launch.sh attended claude --worktree {a.name}   (or codex)")
+
+def cmd_merge(a):
+    """Merge another agent's branch into this checkout's. In a worktree the shared log and project.md are links that git
+    is told to leave alone, and a plain `git merge` stops at them; they give way to the branch's copies for the merge
+    and come back after, conflicts or not. (A worktree never commits them, so they merge cleanly.)"""
+    main = rlog.main_root()
+    if main == ROOT: sys.exit(subprocess.run(["git", "merge", "--no-edit", a.branch], cwd=ROOT).returncode)
+    for rel in SHARED_FILES:
+        subprocess.run(["git", "update-index", "--no-skip-worktree", rel], cwd=ROOT, capture_output=True)
+        if (ROOT / rel).is_symlink(): (ROOT / rel).unlink()
+        subprocess.run(["git", "checkout", "--", rel], cwd=ROOT, capture_output=True)
+    try: rc = subprocess.run(["git", "merge", "--no-edit", a.branch], cwd=ROOT).returncode
+    finally: link_shared(ROOT, main)
+    if rc: print("the merge stopped (see git's message above); the shared log and project.md are linked again")
+    sys.exit(rc)
 
 def cmd_selftest(a):
     h = tools_hash()
@@ -2048,6 +2086,8 @@ def main():
     x.add_argument("--review", action="store_true", help="the material for an outside review instead (stall gate)")
     x = sp.add_parser("validity", help="run or compare the validity check per protocol")
     x.add_argument("protocols", nargs="*"); x.set_defaults(rest=[])
+    x = sp.add_parser("merge", help="merge another agent's branch into this checkout (worktrees: keeps the shared files linked)")
+    x.add_argument("branch")
     x = sp.add_parser("worktree", help="a checkout for a parallel agent"); x.add_argument("name")
     x.add_argument("-q", "--quiet", action="store_true", help="print only the worktree path")
     argv = sys.argv[1:]                 # options may follow the ID; only what comes after -- is a config override

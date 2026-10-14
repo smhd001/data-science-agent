@@ -748,6 +748,22 @@ def main():
     rc, st = rs("status", cwd=wt); check("status in the worktree shows the shared best", vp in st, st)
     check("the worktree shares research/project.md: one set of judge and contest settings",
           (wt / "research" / "project.md").resolve() == pm.resolve())
+    trunk = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    (repo / "src" / pkg / "merged_from_main.py").write_text("# code the main checkout committed after the worktree was made\n")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"); git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "main: code and log")
+    ident_env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    rc, out = rs("merge", trunk, cwd=wt, extra_env=ident_env)
+    gst = subprocess.run(["git", "status", "--porcelain"], cwd=wt, capture_output=True, text=True).stdout
+    check("merge brings the main checkout's code into a worktree, though the main checkout committed the shared log",
+          rc == 0 and (wt / "src" / pkg / "merged_from_main.py").exists() and (wt / "research" / "log.jsonl").resolve() == log.resolve()
+          and (wt / "research" / "project.md").resolve() == pm.resolve() and gst.strip() == "", out + gst)
+    rc, out = rs("show", re.findall(r"ev-[0-9A-Z]{8}", rs("note", "--kind", "message", stdin="Full text. " * 30, agent="other")[1])[0])
+    check("show ev-… prints a note in full", rc == 0 and out.count("Full text.") == 30, out)
+    p = subprocess.run([sys.executable, "-c", f"import numpy as np, pandas as pd; from {pkg}.evaluation.validity import _separability; "
+                        "a = pd.DataFrame({'x': [np.nan] * 60, 'y': np.arange(60.0)}); "
+                        "print(_separability(a, a.copy(), ['x']), 0 <= _separability(a, a.copy(), ['x', 'y']) <= 1)"],
+                       cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo / "src")})
+    check("the validity check takes an entirely empty column (no values: chance)", p.stdout.split() == ["0.5", "True"], p.stdout + p.stderr[-300:])
 
     # --- the correction cycle: amend and retract by the IDs the CLI shows; open work stays visible
     rc, out = rs("amend", qh, "--set", "axis=ensemble", stdin="Relabel.")
