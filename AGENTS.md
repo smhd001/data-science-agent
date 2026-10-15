@@ -6,6 +6,12 @@ after compaction); a new session or an agent taking over starts with `handoff`. 
 `research/log.jsonl` yourself: when no command answers a question about the record, note it with
 `note --kind framework_issue`. Free text goes to the CLI through a quoted heredoc (`<<'EOF'`); flags take only IDs,
 numbers and choices.
+Commands that read text on stdin, and its limits:
+- `ideas`: one line per idea, `axis | question | source`, e.g.
+  `data | Add a count of missing values per row | own profiling`; a question is at most 200 characters;
+- a reason, at most 300 characters: `verdict`, `close`, `promote`, `withdraw`, `amend`, `invalidate`, `stop` (optional);
+- `note`: 300, a message 600, a directive no limit;
+- `new A`: the user's words; `run --script`: the script.
 Correct a record with `amend ID --set key=value` and undo one with `amend ID --retract`, by the ID the CLI shows:
 Q-, A-, V-…, or the ev-… printed next to a verdict, note, promotion, submission, score, final nomination or
 invalidation.
@@ -19,7 +25,7 @@ invalidation.
 - Prefer the axis touched least recently.
 - A sweep over a setting is one question with several runs, not a question per value:
   `run E-… --like R-… --sweep model.learning_rate=0.01,0.03,0.1` (repeat `--sweep` for every combination).
-- When `new E` reports a stall, run an outside review: `handoff --review` prints the material (best recipe, recent
+- When `new E` reports a stall (your own comparisons since the last promotion), run an outside review: `handoff --review` prints the material (best recipe, recent
   verdicts, rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
   `ideas --origin review`, one citing a URL, arXiv id or DOI.
 - Act on findings. A validity finding or a data verdict should become a question on the axis it implies.
@@ -65,6 +71,8 @@ Post-process an earlier run's predictions with `run E-… --base R-… --script`
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
 To combine several runs (a blend, a correction from another model's output), give them all: `--base R-a,R-b`; their
 folders are in `$RESEARCH_BASE_DIRS`, separated by `os.pathsep`, the first being `$RESEARCH_BASE_DIR`.
+Settings after `--` reach a `--base` script as `key=value` arguments (`sys.argv[1:]`), so `--sweep w=0.2,0.5,0.8`
+makes one run per value. Its protocol and data are its inputs'.
 Start every script with a `#` line saying what it does: `recipe` shows it.
 An override `key=value` changes a key the config has, `+key=value` adds one it lacks, `++key=value` does either.
 `run E-… --like R-… -- key=value` repeats run R (its overrides, script and inputs, on the current code) with your
@@ -76,12 +84,13 @@ command and your session. `wait [R-…]` (default: your runs) waits until they e
 9 minutes: give the shell call a 10-minute limit. If a run is still going, it says how far it is. For a longer run,
 start `wait --timeout 0` as a background command if your tool has them (you hear when it ends) and work meanwhile.
 `run … --wait` is `run`, then `wait`.
-`max_concurrent_runs` runs go at once on this machine (all agents together); the rest wait, each agent's in the order
+`max_concurrent_runs` runs go at once on this machine (all agents together; it and `min_free_ram_mb` are the user's
+settings: change them only when the user says so); the rest wait, each agent's in the order
 queued and the agents taking turns. Post-processing runs (`--base`) have a lane of their own with as many slots again,
 so a blend never waits behind trainings. `status` estimates how long the queued trainings will take, and it and `run`
 warn when that outlasts your assignment: `stop` what matters least. Each run gets every core, shared when runs overlap. A queued run also waits until
 its memory fits (on by default): what is available, less what it is expected to take at its peak (its earlier
-attempt, the run it repeats with `--like`, or recent runs of the same model or script) and what the running runs are
+attempt, the run it repeats with `--like`, recent runs of the same model or script, else of its lane) and what the running runs are
 expected to add, must leave `min_free_ram_mb` (`auto`: 10% of the machine's memory, at least 2000 MB). If set, it also
 waits until a GPU has `min_free_gpu_mb` free. If memory nearly runs out while runs share the machine, the run holding the most,
 of those that started after the oldest, is evicted: back to the front of the queue, to start again once its peak fits

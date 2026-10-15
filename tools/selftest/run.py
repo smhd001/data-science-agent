@@ -186,6 +186,9 @@ def main():
     rc, out = rs("new", "E", qc, "--quiet"); e0 = out.strip()
     check("--quiet prints only the new ID", re.fullmatch(r"E-[2-9A-Z]{6}", e0) is not None, out)
     rc, out = rs("new", "E", "Q-NONEXX", "--quiet"); check("--quiet still shows refusals", rc != 0 and "REFUSED" in out, out)
+    rc, out = rs("new", "E", "Q-NONEXX")
+    check("an unknown ID's refusal says where IDs come from and lists the agent's open ones",
+          rc != 0 and "IDs come from the command that makes them" in out and qk in out, out)
     rc, out = rs("run", e0, "--", "model=constant")
     check("`run` refuses before a passing selftest is recorded", rc != 0 and "selftest" in out, out)
     subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'tools'); import rlog; "
@@ -195,6 +198,8 @@ def main():
     rc, out = rs("run", e0, "--", "model=constant")
     check("baseline run succeeds", rc == 0, out)
     check("validity check ran on first use", "validity check" in out, out)
+    check("... and showed its progress while it ran", re.search(r"validity: \d+/\d+ columns", out) is not None
+          and "adversarial check" in out, out)
     rc, st = rs("status", "--full")
     check("finds the vocabulary reset (sev -> data question)", "`sev`" in st and "[data]" in st, st)
     check("finds the trend (created -> target/loss question)", "`created`" in st and "[target/loss]" in st, st)
@@ -262,6 +267,10 @@ def main():
     experiment(qt2, ["model=hgb", "model.max_iter=10"], "unsupported", compare=vh, changed=False)
     rc, out = rs("new", "E", qtrend, "--compare", vh)
     check("stalled: `new E` refuses until an outside review", rc != 0 and "handoff --review" in out, out)
+    qo = ids(rs("ideas", stdin="validation | Another agent's idea\n", agent="other/codex")[1], "Q")[0]   # an axis the checks below don't read
+    rc, out = rs("new", "E", qo, "--compare", vh, agent="other/codex"); eo = (ids(out, "E") or ["E-NONEXX"])[0]
+    check("... but each agent counts its own comparisons: another agent isn't stalled", rc == 0, out)
+    rs("close", eo, "--verdict", "skip", stdin="Self-test: another agent's experiment.", agent="other/codex")
     rc, out = rs("handoff", "--review")
     check("handoff --review renders the review material", rc == 0 and vh in out and "## Recent verdicts" in out, out)
     rs("ideas", "--origin", "review", stdin="model | Try a random forest | intuition\n"
@@ -409,6 +418,22 @@ def main():
           and "average the input runs' predictions" in rcp, out + rcp)
     rc, out = rs("run", eb, "--base", f"{hrun},{r002}", "--script", stdin=blend)
     check("inputs from different protocols (different folds) are refused", rc != 0 and "different protocols" in out, out)
+    wblend = textwrap.dedent("""\
+        # weighted blend of two input runs: w on the first
+        import os, sys, pandas as pd
+        w = float(dict(x.split("=", 1) for x in sys.argv[1:])["w"])
+        ds, o = os.environ["RESEARCH_BASE_DIRS"].split(os.pathsep), os.environ["RESEARCH_RUN_DIR"]
+        for f in ("oof.csv", "preds_test.csv"):
+            a, b = (pd.read_csv(f"{d}/{f}") for d in ds); a["pred"] = w * a["pred"] + (1 - w) * b["pred"]
+            a.to_csv(f"{o}/{f}", index=False)
+        """)
+    rc, out = rs("run", eb, "--base", f"{hrun},{base_run}", "--script", "--sweep", "w=0.1,0.9", stdin=wblend)
+    rw = list(dict.fromkeys(ids(out, "R"))); sw = [field(r, "score") for r in rw]
+    check("a --base script takes key=value settings and --sweep: one run per value, each with its own score",
+          rc == 0 and len(rw) == 2 and None not in sw and sw[0] != sw[1] and field(rw[0], "overrides") == ["w=0.1"], out)
+    rc, out = rs("run", eb, "--base", base_run, "--script", "--", "protocol=proto-002", stdin=blend)
+    check("... but not protocol or data: the refusal says they come from the inputs",
+          rc != 0 and "takes its inputs' protocol and data" in out, out)
     rc, out = rs("handoff")
     check("handoff gives a new agent the best recipe, the assignments and the work in flight",
           rc == 0 and "## Assignments" in out and f"open {ev}" in out and "built by" in out and "## Directives" in out, out)
@@ -433,6 +458,22 @@ def main():
     rs("wait", rv); rc, st = rs("status")
     check("status shows the seed gap measured by repeating a recipe with another seed",
           re.search(rf"measured local seed gap \d\.\d{{5}} \({rv} vs {hrun}", st) is not None, st)
+    p = subprocess.run([sys.executable, "-c", "import research as r; print(r.seed_gap_line([(0.0065, 'R-A', 'R-B'), "
+                        "(0.0006, 'R-C', 'R-D'), (0.0005, 'R-E', 'R-F')], 0.001)); print(r.seed_gap_line([(0.002, 'R-A', 'R-B'), "
+                        "(0.0015, 'R-C', 'R-D'), (0.0005, 'R-E', 'R-F')], 0.001))"], cwd=repo / "tools", capture_output=True, text=True)
+    one, most = (p.stdout.splitlines() + ["", ""])[:2]
+    p2 = subprocess.run([sys.executable, "-c", "import research as r, types; d = lambda **k: k; runs = {"
+                         "'R-A': d(id='R-A', status='succeeded', peak_mb=900, model='lgbm', host='h', ended='1'), "
+                         "'R-B': d(id='R-B', status='succeeded', peak_mb=50, base='R-A', script_hash='s1', host='h', ended='2'), "
+                         "'R-N': d(id='R-N', status='queued', script_hash='s2', host='h'), "
+                         "'R-P': d(id='R-P', status='queued', base='R-A', script_hash='s3', host='h'), "
+                         "'R-Q': d(id='R-Q', status='queued', script_hash='s4', host='other')}; st = types.SimpleNamespace(runs=runs); "
+                         "print(*(r.mem_estimate(st, runs[i])[0] for i in ('R-N', 'R-P', 'R-Q')))"],
+                        cwd=repo / "tools", capture_output=True, text=True)
+    check("a new script's memory is estimated from its lane's recent runs (training or post-processing); none without any",
+          p2.stdout.split() == ["900", "50", "None"], p2.stdout + p2.stderr[-300:])
+    check("the seed-gap advice follows the median: one noisier recipe doesn't say to raise local_noise",
+          "noisier than the rest" in one and "raise it" not in one and "median is above local_noise, raise it" in most, p.stdout + p.stderr[-300:])
     check("show Q lists its experiments, their runs' change and the verdict's comparison",
           ecx in out and f"vs {vh}" in out and re.search(r"R-[2-9A-Z]{6}  0\.\d+ \(\+0\.\d+\)", out) is not None and "[+0." in out, out)
     rc, out = rs("show", "proto-001")

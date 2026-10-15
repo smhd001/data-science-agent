@@ -61,6 +61,18 @@ def stdin_text(cap=None, what="text", required=True) -> str:
     if cap and len(t) > cap: fail(f"{what} is {len(t)} characters; the limit is {cap}. Say it shorter")
     return t
 
+def unknown(st, kind, i):
+    """Refuse an ID that doesn't exist, showing where real ones come from and the agent's own open ones: agents tend
+    to type the next ID before the command that makes it has printed one."""
+    me = agent()
+    if kind == "experiment":
+        mine = [f"{e['id']} ({st.questions[e['q']]['text'][:40]})" for e in st.experiments.values()
+                if not e.get("closed") and e.get("by") == me and e["q"] in st.questions][-6:]
+    else:
+        mine = [f"{q['id']} ({q['text'][:40]})" for q in st.questions.values() if q.get("by") == me and not q["verdicts"]][-6:]
+    fail(f"unknown {kind} {i}. IDs come from the command that makes them, e.g. "
+         "E=$(python tools/research.py new E Q-… -q)" + (f". Your open {kind}s: " + ", ".join(mine) if mine else ""))
+
 def git(*args) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout
 
@@ -222,10 +234,10 @@ def cmd_new(a):
         append("assign", aid, instruction=text, until=until, kind=a.budget, submissions=a.submissions)
         print(f"{aid}  until {until or '-'} ({a.budget})  submissions allowed {a.submissions}"); ident(aid)
         return
-    q = st.questions.get(a.question) or fail(f"unknown question {a.question}")
+    q = st.questions.get(a.question) or unknown(st, "question", a.question)
     if a.compare and a.compare not in st.solutions: fail(f"unknown solution {a.compare}")
     # the stall gate lives exactly where the next experiment is chosen
-    streak, began = st.stall(project().get("stagnation_k", 6))
+    streak, began = st.stall(project().get("stagnation_k", 6), agent())
     if began:
         fail(f"stalled: {len(streak)} comparisons without a promotion (stall began {began[5:16]}). Run an outside review: "
              "`python tools/research.py handoff --review` prints the material; hand it to the investigate subagent (critique the "
@@ -258,7 +270,7 @@ def cmd_ideas(a):
 
 def cmd_verdict(a):
     st = derive()
-    if a.question not in st.questions: fail(f"unknown question {a.question}")
+    if a.question not in st.questions: unknown(st, "question", a.question)
     reason = stdin_text(CAP_SHORT, "a reason")
     ev = append("verdict", None, q=a.question, value=a.value, evidence=a.evidence or [], reason=reason)
     print(f"{a.question} -> {a.value} ({ev['id']})")
@@ -292,10 +304,17 @@ def validity(st, cfg, overrides, proto, data_hash):
         if seen(st): return
         print(f"validity check for {proto['id']} on this data (first use)...")
         env = {"OMP_WAIT_POLICY": "passive", **os.environ, "PYTHONPATH": str(ROOT / "src")}     # it may overlap runs
-        out = subprocess.run([sys.executable, "-m", f"{pkg()}.evaluation.validity", *overrides], cwd=ROOT, env=env,
-                             capture_output=True, text=True)
-        if out.returncode: fail("validity check crashed:\n" + out.stderr[-1500:])
-        res = json.loads(out.stdout.strip().splitlines()[-1])
+        import tempfile
+        with tempfile.TemporaryFile("w+") as res_out:      # the result to a file, so a long one can't fill a pipe
+            p = subprocess.Popen([sys.executable, "-m", f"{pkg()}.evaluation.validity", *overrides], cwd=ROOT, env=env,
+                                 stdout=res_out, stderr=subprocess.PIPE, text=True)
+            tail = []
+            for line in p.stderr:                          # its progress passes through: a long check doesn't look hung
+                if line.startswith("validity: "): print("  " + line.rstrip(), flush=True)
+                else: tail = (tail + [line])[-60:]
+            p.wait(); res_out.seek(0); stdout = res_out.read()
+        if p.returncode: fail("validity check crashed:\n" + "".join(tail)[-1500:])
+        res = json.loads(stdout.strip().splitlines()[-1])
         append("validity", None, protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, **res)
         known = {q.get("finding") for q in st.questions.values()} | {q["text"] for q in st.questions.values()}
         new = [f for f in res["findings"] if f["key"] not in known and f["text"] not in known]
@@ -380,7 +399,7 @@ def cmd_run(a):
     st = derive()
     if a.resume: return resume(a, st)
     if not a.experiment: fail("run needs an experiment: run E-... -- overrides  (or run --resume R-...)")
-    e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
+    e = st.experiments.get(a.experiment) or unknown(st, "experiment", a.experiment)
     if e["closed"]: fail(f"{a.experiment} is closed")
     if selftest_stale(st):
         fail("framework code (tools/) has no passing selftest: run `python tools/research.py selftest`")
@@ -400,8 +419,7 @@ def cmd_run(a):
         overrides = [o for o in like.get("overrides") or [] if override_key(o) not in keys] + overrides
     sys.path.insert(0, str(ROOT / "src"))
     combos = sweep_combos(a.sweep)
-    if a.base and a.sweep: fail("--sweep varies config overrides, and --base runs take none")
-    for extra in combos if len(combos) > 1 else []:   # check every combination before queueing any
+    for extra in combos if len(combos) > 1 and not a.base else []:   # check every combination before queueing any
         keys = {override_key(o) for o in extra}
         try: compose_fixing([o for o in overrides if override_key(o) not in keys] + extra)
         except Exception as ex: fail(f"--sweep {' '.join(extra)}: {str(ex).splitlines()[0][:200]}")
@@ -423,7 +441,7 @@ def sweep_combos(sweeps) -> list[list[str]]:
 
 def queue_run(st, e, a, overrides, script, like) -> str:
     """Check, snapshot and record one run (run_queued); its supervisor is started by `launched`."""
-    bases, base, bdir = [], None, None
+    bases, base, bdir, params = [], None, None, []
     if a.base:                        # post-processing: transform (or combine) earlier runs' predictions
         for bid in [x for x in re.split(r"[,\s]+", a.base) if x]:
             b = st.runs.get(bid) or fail(f"unknown run {bid}")
@@ -432,7 +450,11 @@ def queue_run(st, e, a, overrides, script, like) -> str:
                 fail(f"{bid} has no oof.csv / preds_test.csv on this machine")
             bases.append(b)
         if script is None: fail("--base needs --script: the script transforms the input runs' predictions")
-        if overrides: fail("--base runs take no overrides: they inherit their inputs' protocol and data")
+        given = {override_key(o) for o in overrides}
+        if given & {"protocol", "data"} or any(k.startswith("data.") for k in given):
+            fail(f"a --base run takes its inputs' protocol and data ({bases[0]['protocol']} here): give inputs run under the "
+                 "protocol you want")
+        params = [o.lstrip("+") for o in overrides]   # the script's own settings, key=value in its sys.argv
         if len({b["protocol_hash"] for b in bases}) > 1:
             fail("the input runs used different protocols (different folds): give inputs from one protocol")
         base = bases[0]; bdir = RUNS / base["id"]
@@ -456,7 +478,8 @@ def queue_run(st, e, a, overrides, script, like) -> str:
     shutil.copytree(ROOT / "configs", snap / "configs")
     if script is not None:
         (rdir / "script.py").write_text(script)
-        cmd = [sys.executable, str(rdir / "script.py")]; shown = f"python script.py  (saved in {rid})"
+        cmd = [sys.executable, str(rdir / "script.py"), *params]
+        shown = "python script.py" + "".join(" " + x for x in params) + f"  (saved in {rid})"
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
     model = None if script is not None else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
@@ -486,6 +509,16 @@ def seed_gaps(st, pid):
         if diff and all(override_key(o) == "seed" for o in diff) and all(x.get(k) == y.get(k) for k in ("protocol_hash", "data_hash", "script_hash")):
             out.append((abs(x["score"] - y["score"]), x["id"], y["id"]))
     return sorted(out, reverse=True)
+
+def seed_gap_line(gaps, noise) -> str:
+    """The measured seed gaps against local_noise. The median decides: one recipe that varies more (an artefact, an
+    unstable model) shouldn't raise the floor that judges every comparison."""
+    top = gaps[0]; med = sorted(g[0] for g in gaps)[len(gaps) // 2]
+    if len(gaps) == 1:
+        return f"; measured local seed gap {top[0]:.5f} ({top[1]} vs {top[2]})" + (": above local_noise, raise it" if top[0] > noise else "")
+    return (f"; measured local seed gaps: median {med:.5f} of {len(gaps)}, largest {top[0]:.5f} ({top[1]} vs {top[2]})"
+            + (": the median is above local_noise, raise it" if med > noise else
+               ": only the largest is above local_noise, so that recipe is noisier than the rest" if top[0] > noise else ""))
 
 def override_key(o: str) -> str:
     """The config key an override sets: `+model.alpha=10` -> `model.alpha`."""
@@ -693,16 +726,22 @@ def rss_now(r) -> int:
 def mem_estimate(st, r):
     """(MB, source): the memory run r is expected to take at its peak, from its own earlier attempts, the run it
     repeats (--like), or the largest of the last three succeeded runs of its kind on this machine: train.py runs of
-    the same model, or runs of the same script. (None, None) without such history."""
+    the same model, or runs of the same script; failing those, of its lane (post-processing or training), so a new
+    script is judged by its lane's recent runs. (None, None) without any history in its lane."""
     if r.get("peak_mb"): return r["peak_mb"], "its earlier attempt"
     like = st.runs.get(r.get("like") or "") or {}
     if like.get("peak_mb"): return like["peak_mb"], f"{like['id']}, which it repeats"
     kind = lambda x: ("script", x["script_hash"]) if x.get("script_hash") else ("model", x.get("model"))
     same = sorted((x for x in st.runs.values() if x["status"] == "succeeded" and x.get("peak_mb") and kind(x) == kind(r)
                    and x.get("host") == r.get("host") and (x.get("model") or x.get("script_hash"))), key=lambda x: x.get("ended") or "")[-3:]
+    what = ("runs of the same script" if r.get("script_hash") else f"{r.get('model')} runs")
+    if not same:
+        same = sorted((x for x in st.runs.values() if x["status"] == "succeeded" and x.get("peak_mb") and fast(x) == fast(r)
+                       and x.get("host") == r.get("host")), key=lambda x: x.get("ended") or "")[-3:]
+        what = "post-processing runs" if fast(r) else "training runs"
     if not same: return None, None
     top = max(same, key=lambda x: x["peak_mb"])
-    return top["peak_mb"], (f"{top['id']}, the largest of the last {len(same)} " + ("runs of the same script" if r.get("script_hash") else f"{r['model']} runs"))
+    return top["peak_mb"], f"{top['id']}, the largest of the last {len(same)} {what}"
 
 def memory_wait(st, r, live, ram):
     """Why run r must wait for memory, else None. What is available, less what r is expected to take at its peak and
@@ -1038,7 +1077,7 @@ def mint(st, e, runs, a):
 
 def cmd_close(a):
     st = derive()
-    e = st.experiments.get(a.experiment) or fail(f"unknown experiment {a.experiment}")
+    e = st.experiments.get(a.experiment) or unknown(st, "experiment", a.experiment)
     runs = [st.runs[r] for r in e["runs"] if st.runs[r]["status"] == "succeeded"]
     if e["closed"]:                                   # minting later: closed without --mint, the runs still stand
         if not a.changed: fail(f"{a.experiment} is already closed (`close {a.experiment} --mint` mints from it later)")
@@ -1066,8 +1105,8 @@ def cmd_close(a):
                   "decides (public scores, another protocol), say so in the reason.")
     axis = st.questions[e["q"]]["axis"]
     if runs and all(r.get("base") for r in runs) and axis != "postprocess":
-        print(f"  note: {e['id']} only post-processed predictions (--base) but {e['q']} is on `{axis}`; "
-              f"if `postprocess` fits, relabel it: amend {e['q']} --set axis=postprocess <<'EOF' (and why)")
+        print(f"  note: {e['id']} ran only --base scripts, but {e['q']} is on `{axis}`. If they only transformed earlier "
+              f"runs' predictions (no training), relabel it: amend {e['q']} --set axis=postprocess <<'EOF' (and why)")
     if a.changed: mint(st, e, runs, a)
     elif runs and a.verdict == "supported":
         print(f"  no solution minted: `close {e['id']} --mint` makes its best run one, to compare against, promote and submit")
@@ -1388,7 +1427,7 @@ def cmd_amend(a):
         sets = dict(x.split("=", 1) for x in (a.set or []) if "=" in x) or fail("give --set key=value, or --retract")
         allowed = AMENDABLE.get(t, set())
         if set(sets) - allowed:
-            fail(f"{sorted(set(sets) - allowed)} cannot be amended on a {t}" + (f"; amendable: {', '.join(sorted(allowed))}" if allowed else why))
+            fail(f"{sorted(set(sets) - allowed)} cannot be amended on {'an' if t[0] in 'aeiou' else 'a'} {t}" + (f"; amendable: {', '.join(sorted(allowed))}" if allowed else why))
         for k, val in sets.items():
             if CHOICES.get((t, k)) and val not in CHOICES[(t, k)]: fail(f"{t}.{k} must be one of {', '.join(CHOICES[(t, k)])}, not {val!r}")
         if "until" in sets: sets["until"] = parse_until(sets["until"])
@@ -1452,14 +1491,12 @@ def cmd_status(a):
     gaps = seed_gaps(st, p.get("primary_protocol")); noise = p.get("local_noise") or 0
     print(f"judge       {p.get('promotion_judge') or 'UNSET (promote refuses)'}  primary {p.get('primary_protocol')}  "
           f"noise local {noise} / public {c.get('public_noise')}"
-          + (f"; measured local seed gap {gaps[0][0]:.5f} ({gaps[0][1]} vs {gaps[0][2]}"
-             + (f", the largest of {len(gaps)}" if len(gaps) > 1 else "") + ")" + (": above local_noise, raise it" if gaps[0][0] > noise else "")
-             if gaps else "; local seed gap not measured yet (`run E-… --like R-… -- seed=1`)"))
+          + (seed_gap_line(gaps, noise) if gaps else "; local seed gap not measured yet (`run E-… --like R-… -- seed=1`)"))
     fr = st.frontier()
     print("frontier    " + "  ".join(f"{ax} {len(f['open'])}/{f['tested']}" for ax, f in fr.items()) + "   (open/tested)")
     nxt = next_candidate(st)
     if nxt: print(f"next open   {nxt}")
-    k = p.get("stagnation_k", 6); streak, began = st.stall(k)
+    k = p.get("stagnation_k", 6); streak, began = st.stall(k, agent())
     print(f"stagnation  {len(streak)}/{k} comparisons since the last promotion or review"
           + ("  -> stalled: run `handoff --review` and an outside review (see `new E`)" if began else ""))
     if st.submissions: print(f"agreement   {agreement_line(st)}")
@@ -1832,7 +1869,7 @@ def sec_judge(p):
 
 def sec_search(st, p):
     import collections
-    streak, began = st.stall(p.get("stagnation_k", 6))
+    streak, began = st.stall(p.get("stagnation_k", 6), agent())
     out = ["## Search so far", "  ".join(f"{ax} {len(f['open'])} open / {f['tested']} tested" for ax, f in st.frontier().items())]
     if began:
         axes = collections.Counter(st.questions[e["q"]]["axis"] for e in streak)
@@ -1969,7 +2006,7 @@ def cmd__stop_hook(a):
     try:
         st = derive(); me = agent(); asg = st.active_assignment(me); left = remaining(st)
         if not asg or asg.get("kind") != "target" or left is None or left <= 10: return
-        p = project(); _, began = st.stall(p.get("stagnation_k", 6)); nxt = next_candidate(st)
+        p = project(); _, began = st.stall(p.get("stagnation_k", 6), agent()); nxt = next_candidate(st)
         n_open = sum(len(f["open"]) for f in st.frontier().values())
         live = [r for r in st.runs.values() if r["status"] in LIVE and r.get("by") == me]
         msg = (f"Stopped with {left:.0f} min left on {asg['id']} (target budget): {n_open} open question(s)"

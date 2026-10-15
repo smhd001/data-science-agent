@@ -181,14 +181,18 @@ class State:
                 a["open"].append(q["id"])
         return out
 
-    def stall(self, k: int):
-        """(streak, began). streak = compared experiments closed since the later of the last promotion and the last
-        outside review that lifted a stall; began = when the current stall started (None if not stalled). A stall is
-        lifted by >= REVIEW_IDEAS ideas logged with origin `review` after it began, at least one citing a URL, arXiv id or DOI."""
+    def stall(self, k: int, by=None):
+        """(streak, began) for agent `by` (everyone's when None). streak = compared experiments the agent closed since
+        the later of the last promotion (anyone's) and the last outside review of its own that lifted a stall; began =
+        when its current stall started (None if not stalled). Each agent counts its own: with several agents a
+        team-wide count fills several times as fast. A stall is lifted by >= REVIEW_IDEAS ideas the agent logs with
+        origin `review` after it began, at least one citing a URL, arXiv id or DOI."""
         live = self.promotions
         if len(live) <= 1: return [], None          # draft phase: the draft rule governs, not stagnation
-        closed = sorted((e for e in self.experiments.values() if e.get("closed") and e.get("compare")), key=lambda e: e["closed_i"])
-        reviews = sorted((q for q in self.questions.values() if q.get("origin") == "review"), key=lambda q: q["_i"])
+        mine = lambda x, key: by is None or x.get(key) == by
+        closed = sorted((e for e in self.experiments.values() if e.get("closed") and e.get("compare") and mine(e, "closed_by")),
+                        key=lambda e: e["closed_i"])
+        reviews = sorted((q for q in self.questions.values() if q.get("origin") == "review" and mine(q, "by")), key=lambda q: q["_i"])
         since = live[-1]["_i"]
         while True:
             streak = [e for e in closed if e["closed_i"] > since]
@@ -282,7 +286,7 @@ def derive() -> State:
             r["ended"] = e["t"]; mb = (e.get("resources") or {}).get("max_rss_mb")   # peak_mb: the most it took, any attempt
             if mb: r["peak_mb"] = max(r.get("peak_mb") or 0, mb)
         elif t == "close" and ref in st.experiments:
-            st.experiments[ref]["closed"] = e["t"]; st.experiments[ref]["closed_i"] = i
+            st.experiments[ref]["closed"] = e["t"]; st.experiments[ref]["closed_i"] = i; st.experiments[ref]["closed_by"] = e.get("by")
         elif t == "solution":
             st.solutions[ref] = {**e, "id": ref, "submissions": [], "public": []}
         elif t == "promote":

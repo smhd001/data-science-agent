@@ -84,7 +84,9 @@ def check(proto, train, test, target, id_col, max_rows=20000, seed=0):
     feats, findings = {}, []
     def find(key, axis, feature, severity, text): findings.append({"key": key, "axis": axis, "feature": feature,
                                                                    "severity": severity, "text": text})
-    for c in cols:
+    marks = {round(len(cols) * k / 4) for k in (1, 2, 3, 4)}
+    for i, c in enumerate(cols, 1):
+        if i in marks: print(f"validity: {i}/{len(cols)} columns", file=sys.stderr, flush=True)   # `run` passes it on
         f = {"protocol": _separability(v_, t_, [c]), "random": _separability(r_, t_, [c])}
         f["dependence"] = round(_dependence(train[c], train[target], classification), 2)
         f["missing"] = [round(float(train[c].isna().mean()), 3), round(float(test[c].isna().mean()), 3)]
@@ -143,6 +145,7 @@ def check(proto, train, test, target, id_col, max_rows=20000, seed=0):
                      f"{ratio:.2f}x from the earliest to the latest eighth of training; the test lies later still.")
     plain = [c for c in cols if c not in idlike | timeish]
     if plain:
+        print("validity: all columns together (adversarial check)", file=sys.stderr, flush=True)
         a, b = _separability(v_, t_, plain), _separability(r_, t_, plain)
         summary["adversarial"] = {"protocol": a, "random": b}
         if a >= b + 0.05:
