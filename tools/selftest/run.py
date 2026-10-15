@@ -177,6 +177,10 @@ def main():
         """))
     q = ids(out, "Q"); check("six ideas logged in one call", rc == 0 and len(q) == 6, out)
     qc, ql, qh, qk, qt1, qt2 = q
+    n0 = log.read_text().count('"type":"question"')
+    rc, out = rs("ideas", stdin="data | A good first line\nmodel: a line in the wrong format\n")
+    check("an ideas batch with a bad line saves nothing and names the line", rc != 0 and "nothing saved" in out
+          and "model: a line" in out and n0 >= 6 and log.read_text().count('"type":"question"') == n0, out)
 
     # --- runs need a passing selftest of the current tools/ (this copy records one, as `selftest` does on a pass)
     rc, out = rs("new", "E", qc, "--quiet"); e0 = out.strip()
@@ -304,6 +308,10 @@ def main():
     rs("submit", vh); rc, out = rs("score", vh, "--public", "64.0")
     rc, st = rs("status"); check("agreement is derived from declared comparisons", "local better: public agreed 1 of 1" in st, st)
     rc, out = rs("submit", best); check("quota / submission budget enforced", rc != 0, out)
+    before = log.read_text(); rc, out = rs("best"); bf = re.search(r"wrote (\S+):", out)
+    check("best writes the best local run as a checked submission file, recording nothing",
+          rc == 0 and re.search(r"best run under proto-\d+: R-", out) is not None and bf is not None
+          and (repo / bf.group(1)).exists() and log.read_text() == before, out)
 
     # --- post-processing runs (--base): the CLI scores them; an untouched OOF makes them public-only
     def new_ids(out): return [l.split()[0] for l in out.splitlines() if re.match(r"[QE]-[2-9A-Z]{6}\b", l)]
@@ -761,9 +769,12 @@ def main():
     check("show ev-… prints a note in full", rc == 0 and out.count("Full text.") == 30, out)
     p = subprocess.run([sys.executable, "-c", f"import numpy as np, pandas as pd; from {pkg}.evaluation.validity import _separability; "
                         "a = pd.DataFrame({'x': [np.nan] * 60, 'y': np.arange(60.0)}); "
-                        "print(_separability(a, a.copy(), ['x']), 0 <= _separability(a, a.copy(), ['x', 'y']) <= 1)"],
+                        "print(_separability(a, a.copy(), ['x']), 0 <= _separability(a, a.copy(), ['x', 'y']) <= 1); "
+                        "f = lambda k, v: pd.DataFrame({'z': [np.nan] * (300 - k) + [v] * k}); "     # values in one block: a CV
+                        "print(*(0 <= _separability(f(k, 1.0), f(k, 2.0), ['z']) <= 1 for k in (1, 10)))"],  # fold misses them
                        cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo / "src")})
-    check("the validity check takes an entirely empty column (no values: chance)", p.stdout.split() == ["0.5", "True"], p.stdout + p.stderr[-300:])
+    check("the validity check takes an empty column (chance) and one with only a few values",
+          p.stdout.split() == ["0.5", "True", "True", "True"], p.stdout + p.stderr[-300:])
 
     # --- the correction cycle: amend and retract by the IDs the CLI shows; open work stays visible
     rc, out = rs("amend", qh, "--set", "axis=ensemble", stdin="Relabel.")
@@ -836,6 +847,8 @@ def main():
     except subprocess.TimeoutExpired: silent.kill(); rc, out = None, "still waiting after 20 s"
     silent.stdin.close()
     check("a command whose stdin stays open and silent refuses in seconds instead of hanging", rc not in (0, None) and "required on stdin" in out, out)
+    check("... and shows the command again with the heredoc it lacked",
+          "python tools/research.py note --kind message <<'EOF'" in out and "  EOF" in out, out)
 
     # --- corrections and integrity
     run_end = next(json.loads(l) for l in log.read_text().splitlines() if l.strip() and '"run_end"' in l)

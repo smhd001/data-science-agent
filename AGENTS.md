@@ -123,6 +123,8 @@ the file (scheduled for the next free slot) for an uploader agent (`uploader-pro
 `submit` refuses predictions identical to an earlier submission unless `--again`.
 Name your pick with `final V-…` once you have submitted, and again whenever it changes: a session can end without
 warning (a usage limit, a crash), and the record should still say what you would choose.
+When no agent can upload any more, the user runs `best`: the finished run with the best local score under the primary
+protocol, judged or not, written as a checked submission file to upload by hand.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
 next open question — keep going while time remains and the frontier has candidates.
 
@@ -144,7 +146,7 @@ next open question — keep going while time remains and the frontier has candid
 | `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--mint]`, `promote V-…` | conclude |
-| `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt` | contest |
+| `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt`, `best [--file F]` | contest |
 | `note --kind directive\|message\|environment\|framework_issue`, `amend ID --set k=v \| --retract`, `invalidate REF`, `validity [PROTO…]`, `manifest`, `reconcile`, `worktree NAME`, `merge BRANCH`, `selftest` | maintenance |
 
 `-q` makes `ideas`, `new`, `run`, `close` and `worktree` print only the new ID(s), for scripts:

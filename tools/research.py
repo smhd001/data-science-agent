@@ -55,7 +55,9 @@ def stdin_text(cap=None, what="text", required=True) -> str:
     import select
     t = ""
     if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 3)[0]: t = sys.stdin.read().strip()
-    if required and not t: fail(f"{what} required on stdin (use a quoted heredoc: <<'EOF')")
+    if required and not t:                     # show the very command again, with the heredoc it lacked
+        import shlex
+        fail(f"{what} required on stdin. Run it as:\n  python tools/research.py {shlex.join(sys.argv[1:])} <<'EOF'\n  <{what}>\n  EOF")
     if cap and len(t) > cap: fail(f"{what} is {len(t)} characters; the limit is {cap}. Say it shorter")
     return t
 
@@ -237,12 +239,15 @@ def cmd_new(a):
     for r in related(st, q["text"], exclude={q["id"]}, n=3): print("  related: " + fmt_q(st, r))
 
 def cmd_ideas(a):
-    st = derive(); made = []
-    for line in stdin_text(what="ideas").splitlines():
-        if not line.strip(): continue
+    st = derive(); made, rows, bad = [], [], []
+    for line in stdin_text(what="ideas").splitlines():          # all lines checked first: a batch is saved whole or not
+        if not line.strip(): continue                           # at all, so a resent batch can't duplicate its first half
         parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 2 or parts[0] not in AXES: fail(f"'{line[:60]}': expected 'axis | question | source', axis in {AXES}")
-        if len(parts[1]) > CAP_LINE: fail(f"'{parts[1][:40]}...' is longer than {CAP_LINE} characters")
+        if len(parts) < 2 or parts[0] not in AXES: bad.append(f"'{line[:60]}': expected 'axis | question | source', axis in {AXES}")
+        elif len(parts[1]) > CAP_LINE: bad.append(f"'{parts[1][:40]}...' is longer than {CAP_LINE} characters")
+        else: rows.append(parts)
+    if bad: fail("nothing saved; fix these lines and send the whole batch again:\n  " + "\n  ".join(bad))
+    for parts in rows:
         qid = new_id("Q")
         append("question", qid, text=parts[1], axis=parts[0], source=parts[2] if len(parts) > 2 and parts[2] else None,
                origin=a.origin)
@@ -260,7 +265,7 @@ def cmd_verdict(a):
 
 def cmd_note(a):
     text = stdin_text({"directive": None, "message": 2 * CAP_SHORT}.get(a.kind, CAP_SHORT), "the note")
-    ev = append("note", None, kind=a.kind, text=text); print(f"noted ({a.kind}) {ev['id']}; retire it later: amend {ev['id']} --retract")
+    ev = append("note", None, kind=a.kind, text=text); print(f"noted ({a.kind}) {ev['id']}; retire it later: amend {ev['id']} --retract <<'EOF' (and why)")
 
 
 # --------------------------------------------------------------------- running
@@ -1062,7 +1067,7 @@ def cmd_close(a):
     axis = st.questions[e["q"]]["axis"]
     if runs and all(r.get("base") for r in runs) and axis != "postprocess":
         print(f"  note: {e['id']} only post-processed predictions (--base) but {e['q']} is on `{axis}`; "
-              f"if `postprocess` fits, relabel it: amend {e['q']} --set axis=postprocess")
+              f"if `postprocess` fits, relabel it: amend {e['q']} --set axis=postprocess <<'EOF' (and why)")
     if a.changed: mint(st, e, runs, a)
     elif runs and a.verdict == "supported":
         print(f"  no solution minted: `close {e['id']} --mint` makes its best run one, to compare against, promote and submit")
@@ -1196,6 +1201,46 @@ def collect_results() -> int:
                 if (q / "taken" / f"{name}.{ext}").exists(): (q / "taken" / f"{name}.{ext}").rename(q / "done" / f"{name}.{ext}")
     return n
 
+def submission_file(st, rid, proto, out, built=False):
+    """Run rid's test predictions as the contest's submission file at out (built=True: out is an existing file to check),
+    checked against the sample submission."""
+    import pandas as pd
+    sub_mod, checks = mod("submission"), mod("evaluation.checks")
+    r = st.runs[rid]
+    while r.get("base"): r = st.runs[r["base"]]           # the configuration the predictions were trained with
+    cfg = compose(r.get("overrides") or [])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not built:
+        pr = protocol(proto)
+        sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / rid / "preds_test.csv", ROOT / cfg.data.sample_submission,
+                                    out, kind=cfg.data.get("submission", "value"), classes=pr.get("classes"),
+                                    threshold=pr.get("threshold", 0.5))
+    else:
+        sub, sample = pd.read_csv(out), pd.read_csv(ROOT / cfg.data.sample_submission)
+    ok, msg = checks.submission_format(sub, sample)
+    if not ok: fail(f"submission format: {msg}")
+    return sub
+
+def cmd_best(a):
+    """The best finished run by local evidence (the primary protocol's score), judged or not, written as a submission
+    file to upload by hand when no agent can (a usage limit, a crash). Records nothing."""
+    st = derive(); prim = project().get("primary_protocol") or fail("research/project.md names no primary_protocol")
+    d = protocol(prim)["direction"]
+    runs = [r for r in st.runs.values() if r["status"] == "succeeded" and r.get("score") is not None and r.get("protocol") == prim
+            and not {r["id"], r.get("protocol_hash"), r.get("data_hash")} & set(st.invalid)
+            and (ROOT / "artifacts" / "runs" / r["id"] / "preds_test.csv").exists()]
+    if not runs: fail(f"no finished run under {prim} has test predictions")
+    b = runs[0]
+    for r in runs[1:]:
+        if better(d, r["score"], b["score"]): b = r
+    out = Path(a.file) if a.file else ROOT / "artifacts" / "submissions" / f"best_{b['id']}_{now():%Y%m%dT%H%M%S}.csv"
+    submission_file(st, b["id"], prim, out)
+    v = next((s["id"] for s in st.solutions.values() if s["run"] == b["id"]), None)
+    print(f"best run under {prim}: {b['id']} ({b.get('by')}), local {b['score']:.5f}, finished {(b.get('ended') or '')[:16]}"
+          + (f", solution {v}" if v else ", not minted"))
+    print(f"wrote {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}: it passes the submission checks. "
+          "Upload it by hand; nothing is recorded.")
+
 def cmd_submit(a):
     st = derive(); p = project(); c = p.get("contest", {}); up = c.get("upload") or {"via": "manual"}
     via = up.get("via", "manual")
@@ -1216,22 +1261,8 @@ def cmd_submit(a):
     if st.suspect(v["id"]): fail(f"{v['id']} is suspect")
     if v.get("external") and not c.get("external_data_allowed", False): fail("this solution uses external data; the rules forbid it")
     if v.get("pretrained") and not c.get("pretrained_allowed", True): fail("this solution uses pretrained weights; the rules forbid it")
-    sub_mod, checks = mod("submission"), mod("evaluation.checks")
-    r = st.runs[v["run"]]
-    while r.get("base"): r = st.runs[r["base"]]           # the configuration the solution was trained with
-    cfg = compose(r.get("overrides") or [])
     out = Path(a.file) if a.file else ROOT / "artifacts" / "submissions" / f"{v['id']}_{now():%Y%m%dT%H%M%S}.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    import pandas as pd
-    if not a.file:
-        pr = protocol(v["protocol"])
-        sub, sample = sub_mod.build(ROOT / "artifacts" / "runs" / v["run"] / "preds_test.csv", ROOT / cfg.data.sample_submission,
-                                    out, kind=cfg.data.get("submission", "value"), classes=pr.get("classes"),
-                                    threshold=pr.get("threshold", 0.5))
-    else:
-        sub, sample = pd.read_csv(out), pd.read_csv(ROOT / cfg.data.sample_submission)
-    ok, msg = checks.submission_format(sub, sample)
-    if not ok: fail(f"submission format: {msg}")
+    sub = submission_file(st, v["run"], v["protocol"], out, built=bool(a.file))
     ch = content_hash(sub)
     dup = next((s for s in st.submissions if s.get("content_hash") == ch and not s.get("withdrawn") and not s.get("failed")), None)
     if dup and not a.again:
@@ -1374,7 +1405,7 @@ def cmd_invalidate(a):
         fail(f"{r} is not a protocol, run, solution, protocol hash or data hash in the record")
     ev = append("invalidate", r, reason=stdin_text(CAP_SHORT, "a reason"))
     st = derive(); hit = [v for v in st.solutions if st.suspect(v)]
-    print(f"invalidated {r} ({ev['id']}); suspect now: {', '.join(hit) or 'none'}; undo: amend {ev['id']} --retract")
+    print(f"invalidated {r} ({ev['id']}); suspect now: {', '.join(hit) or 'none'}; undo: amend {ev['id']} --retract <<'EOF' (and why)")
 
 def cmd_manifest(a):
     import yaml
@@ -1879,7 +1910,7 @@ def cmd_handoff(a):
     ms = [n for n in st.notes if n["kind"] == "message"][-10:]
     out += ["", "## Messages between agents (newest last)"] + ([f"- {when(n['t'])} [{n.get('by') or '?'}] {n['text'][:300]}{'…' if len(n['text']) > 300 else ''} ({n['id']})" for n in ms] or ["none"])
     ds = [n for n in st.notes if n["kind"] == "directive"]
-    out += ["", "## Directives (standing instructions; retire one with amend ID --retract)"] + (
+    out += ["", "## Directives (standing instructions; retire one with amend ID --retract <<'EOF' and why)"] + (
         [("- " + (f"[{n['by']}] " if n.get("by") else "") + n["text"][:300] + f" ({n['id']})") for n in ds] or ["none"])
     env = rlog.env_stamp(); en = [n for n in st.notes if n["kind"] == "environment"][-6:]
     out += ["", "## Environment"] + ([f"- {'' if n.get('env') == env else '[recheck] '}{n['text'][:200]} ({n['id']})" for n in en] or ["none"]) + [""]
@@ -2058,6 +2089,8 @@ def main():
     x = sp.add_parser("promote"); x.add_argument("solution")
     x = sp.add_parser("submit"); x.add_argument("solution"); x.add_argument("--file"); x.add_argument("--check", action="store_true")
     x.add_argument("--again", action="store_true", help="allow predictions identical to an earlier submission")
+    x = sp.add_parser("best", help="the best finished run by local score, as a submission file to upload by hand; records nothing")
+    x.add_argument("--file", help="where to write it (default artifacts/submissions/best_R-…_TIME.csv)")
     x = sp.add_parser("collect"); x.add_argument("--wait", type=float, metavar="MIN", help="wait up to MIN minutes for a result")
     x = sp.add_parser("withdraw"); x.add_argument("solution")
     sp.add_parser("uploader-prompt")
