@@ -1,4 +1,5 @@
 """Draft model families. Built from config via `_target_: <pkg>.models.sk.build`."""
+import os
 import numpy as np
 from sklearn.dummy import DummyRegressor, DummyClassifier
 from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
@@ -11,7 +12,8 @@ from sklearn.pipeline import make_pipeline
 def build(kind: str, task: str = "regression", seed: int = 0, **params):
     reg = task == "regression"
     if kind in ("hgb", "lgbm", "xgb"): params = {"random_state": seed, **params}
-    if kind == "catboost": params = {"random_seed": seed, **params}
+    if kind == "catboost":           # CatBoost ignores OMP_NUM_THREADS: the run's share of the cores comes from RESEARCH_THREADS
+        params = {"random_seed": seed, **({"thread_count": int(os.environ["RESEARCH_THREADS"])} if "RESEARCH_THREADS" in os.environ else {}), **params}
     if kind == "constant":
         return DummyRegressor(strategy=params.get("strategy", "median")) if reg else DummyClassifier(strategy="prior")
     if kind == "hgb":

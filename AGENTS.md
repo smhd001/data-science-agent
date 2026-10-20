@@ -71,8 +71,8 @@ Post-process an earlier run's predictions with `run E-… --base R-… --script`
 validation rows) to `$RESEARCH_RUN_DIR`. The CLI scores it; an unchanged `oof.csv` marks the run public-only.
 To combine several runs (a blend, a correction from another model's output), give them all: `--base R-a,R-b`; their
 folders are in `$RESEARCH_BASE_DIRS`, separated by `os.pathsep`, the first being `$RESEARCH_BASE_DIR`.
-Settings after `--` reach a `--base` script as `key=value` arguments (`sys.argv[1:]`), so `--sweep w=0.2,0.5,0.8`
-makes one run per value. Its protocol and data are its inputs'.
+Settings after `--` reach a script as `key=value` arguments (`sys.argv[1:]`), so `--sweep w=0.2,0.5,0.8` makes one
+run per value. `protocol=` and `data=` pick a training script's protocol and data; a `--base` run's are its inputs'.
 Start every script with a `#` line saying what it does: `recipe` shows it.
 An override `key=value` changes a key the config has, `+key=value` adds one it lacks, `++key=value` does either.
 `run E-… --like R-… -- key=value` repeats run R (its overrides, script and inputs, on the current code) with your
@@ -88,7 +88,9 @@ start `wait --timeout 0` as a background command if your tool has them (you hear
 settings: change them only when the user says so); the rest wait, each agent's in the order
 queued and the agents taking turns. Post-processing runs (`--base`) have a lane of their own with as many slots again,
 so a blend never waits behind trainings. `status` estimates how long the queued trainings will take, and it and `run`
-warn when that outlasts your assignment: `stop` what matters least. Each run gets every core, shared when runs overlap. A queued run also waits until
+warn when that outlasts your assignment: `stop` what matters least. Each run gets cores ÷ `max_concurrent_runs`
+threads: OpenMP libraries (LightGBM, XGBoost, HistGradientBoosting, torch) obey `OMP_NUM_THREADS`; give the others
+`$RESEARCH_THREADS` (CatBoost `thread_count`, sklearn `n_jobs`). A queued run also waits until
 its memory fits (on by default): what is available, less what it is expected to take at its peak (its earlier
 attempt, the run it repeats with `--like`, recent runs of the same model or script, else of its lane) and what the running runs are
 expected to add, must leave `min_free_ram_mb` (`auto`: 10% of the machine's memory, at least 2000 MB). If set, it also
@@ -135,7 +137,9 @@ warning (a usage limit, a crash), and the record should still say what you would
 When no agent can upload any more, the user runs `best`: the finished run with the best local score under the primary
 protocol, judged or not, written as a checked submission file to upload by hand.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
-next open question — keep going while time remains and the frontier has candidates.
+next open question — keep going while time remains. When everything left ties within noise, change direction instead
+of stopping: a new view of the data, a new model family, an objective, or an outside review by a fresh agent. Step
+gains come from such changes, and only an agent still working finds them.
 
 ## Writing
 - Write for a reader who already has the log. Never restate what `status` shows.

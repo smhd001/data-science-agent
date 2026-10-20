@@ -431,6 +431,9 @@ def main():
     rw = list(dict.fromkeys(ids(out, "R"))); sw = [field(r, "score") for r in rw]
     check("a --base script takes key=value settings and --sweep: one run per value, each with its own score",
           rc == 0 and len(rw) == 2 and None not in sw and sw[0] != sw[1] and field(rw[0], "overrides") == ["w=0.1"], out)
+    rc, out = rs("run", eb, "--base", f"{hrun},{base_run}", "--script", "--", "w=0.5", "-q", stdin=wblend)
+    check("an option after -- is refused, not passed to the script as a setting",
+          rc != 0 and "only key=value settings" in out and "-q" in out, out)
     rc, out = rs("run", eb, "--base", base_run, "--script", "--", "protocol=proto-002", stdin=blend)
     check("... but not protocol or data: the refusal says they come from the inputs",
           rc != 0 and "takes its inputs' protocol and data" in out, out)
@@ -501,6 +504,9 @@ def main():
         "model | Bands as a multiclass task\nvalidation | A contest metric and split given by name\n"
         "validation | Rolling time folds\nmodel | Gradient-boosting libraries\n")[1])
     esc = rs("new", "E", qsc, "--quiet")[1].strip()
+    p = subprocess.run([sys.executable, "tools/research.py", "new", "E", "Q-NONEXX", "-q"], cwd=repo, capture_output=True, text=True)
+    check("with -q a refusal goes to stderr, so E=$(... -q) captures no refusal as an ID",
+          p.returncode != 0 and p.stdout == "" and "REFUSED" in p.stderr, p.stdout + p.stderr)
     rc, out = rs("run", esc, "--script", stdin=textwrap.dedent("""\
         import os, json, pandas as pd
         o = os.environ["RESEARCH_RUN_DIR"]; tr, te = pd.read_csv("data/raw/train.csv"), pd.read_csv("data/raw/test.csv")
@@ -510,6 +516,25 @@ def main():
         json.dump({"score": 0.0}, open(f"{o}/metrics.json", "w"))      # a self-reported score is ignored
         """))
     check("a script run is scored by the CLI, not by itself", rc == 0 and score_in(out) not in (None, 0.0), out)
+    rc, out = rs("run", esc, "--script", "--sweep", "q=0.2,0.8", stdin=textwrap.dedent("""\
+        # predict a quantile q of the training target
+        import os, sys, pandas as pd
+        q = float(dict(x.split("=", 1) for x in sys.argv[1:])["q"])
+        o = os.environ["RESEARCH_RUN_DIR"]; tr, te = pd.read_csv("data/raw/train.csv"), pd.read_csv("data/raw/test.csv")
+        tr = tr.sort_values("created"); va = tr.tail(len(tr) // 5); v = tr.head(len(tr) - len(va))["y"].quantile(q)
+        pd.DataFrame({"id": va["id"], "fold": 0, "y": va["y"], "pred": v}).to_csv(f"{o}/oof.csv", index=False)
+        pd.DataFrame({"id": te["id"], "pred": v}).to_csv(f"{o}/preds_test.csv", index=False)
+        """))
+    rq = list(dict.fromkeys(ids(out, "R"))); sq = [field(r, "score") for r in rq]
+    check("a training script takes key=value settings and --sweep too (not only a --base one)",
+          rc == 0 and len(rq) == 2 and None not in sq and sq[0] != sq[1] and field(rq[0], "overrides") == ["q=0.2"], out)
+    rc, out = rs("run", esc, "--script", stdin="import os; print('threads', os.environ.get('OMP_NUM_THREADS'), "
+                 "os.environ.get('RESEARCH_THREADS'))\n")
+    tl = repo / "artifacts" / "runs" / (ids(out, "R") or ["R-NONEXX"])[0] / "log.txt"; out = tl.read_text() if tl.exists() else out
+    cap = int(re.search(r"(?m)^max_concurrent_runs:\s*(\d+)", (repo / "research" / "project.md").read_text()).group(1))
+    share = max(1, (os.cpu_count() or 1) // cap)
+    check("each run gets cores / max_concurrent_runs threads (OMP_NUM_THREADS and RESEARCH_THREADS)",
+          f"threads {share} {share}" in out, out)
     rc, out = rs("run", esc, "--script", stdin="print('trained, wrote nothing')\n")
     check("a run that writes no oof.csv fails", rc != 0 and "no oof.csv" in out, out)
 
@@ -549,6 +574,9 @@ def main():
     check("command adapter: submit uploads and records the score", rc == 0 and f"{v0} public 63.3" in out, out)
     rc, out = rs("submit", vh)
     check("predictions identical to an earlier submission are refused", rc != 0 and "same predictions" in out, out)
+    rc, out = rs("submit", vh, "--check")
+    check("... but --check passes them, with a note", rc == 0 and "passes all submission checks" in out
+          and "same predictions" in out and "needs --again" in out, out)
     rc, out = rs("submit", vh, "--again")
     check("--again allows a deliberate duplicate", rc == 0 and f"{vh} public 63.3" in out, out)
     fb = repo / "fakebin"; fb.mkdir(); (fb / "kaggle").write_text(textwrap.dedent("""\

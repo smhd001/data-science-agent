@@ -22,7 +22,8 @@ CAP_LINE, CAP_SHORT = 200, 300
 
 # --------------------------------------------------------------------- helpers
 def fail(msg):
-    print(f"REFUSED: {msg}", file=sys.__stdout__); sys.exit(1)
+    # with --quiet, stdout carries only a minted ID for `X=$(...)`: a refusal there would become the next command's ID
+    print(f"REFUSED: {msg}", file=sys.__stderr__ if QUIET else sys.__stdout__); sys.exit(1)
 
 def ident(x):
     """With --quiet, a minted ID (or path) is all a command prints, so scripts can capture it."""
@@ -407,6 +408,8 @@ def cmd_run(a):
         fail("uncommitted changes in src/ or configs/. Commit them so the run has a code identity")
     gpu_guard_available()
     overrides = [x for x in a.rest if x != "--"]
+    bad = [o for o in overrides if "=" not in o and not o.startswith("~")]
+    if bad: fail(f"after -- only key=value settings ({' '.join(bad)} isn't one); put options like -q before --")
     script = stdin_text(what="the script") if a.script else None
     like = None
     if a.like:                        # a variant: R's command, script and inputs, with these overrides on top
@@ -450,8 +453,7 @@ def queue_run(st, e, a, overrides, script, like) -> str:
                 fail(f"{bid} has no oof.csv / preds_test.csv on this machine")
             bases.append(b)
         if script is None: fail("--base needs --script: the script transforms the input runs' predictions")
-        given = {override_key(o) for o in overrides}
-        if given & {"protocol", "data"} or any(k.startswith("data.") for k in given):
+        if any(selects_inputs(o) for o in overrides):
             fail(f"a --base run takes its inputs' protocol and data ({bases[0]['protocol']} here): give inputs run under the "
                  "protocol you want")
         params = [o.lstrip("+") for o in overrides]   # the script's own settings, key=value in its sys.argv
@@ -461,14 +463,18 @@ def queue_run(st, e, a, overrides, script, like) -> str:
         proto = protocol(base["protocol"])
         if proto["hash"] != base["protocol_hash"]: fail(f"{base['protocol']} changed since {base['id']} ran; re-run it")
         data_hash = base["data_hash"]
+    elif script is not None:          # a training script: protocol= and data= pick the inputs, the rest are its settings
+        params = [o.lstrip("+") for o in overrides if not selects_inputs(o)]
+        cfg, used = compose_fixing([o for o in overrides if selects_inputs(o)]); overrides = used + params
     else:
-        cfg, overrides = compose_fixing(overrides)
+        cfg, overrides = compose_fixing(overrides); used = overrides
+    if not base:
         proto = protocol(cfg.protocol)
         manifest = load_manifest()
         ok, msg = mod("evaluation.checks").data_usage(manifest, list(cfg.data.get("files", [])))
         if not ok: fail(f"data usage: {msg}")
         data_hash = data_identity(manifest, list(cfg.data.get("files", [])))
-        validity(st, cfg, overrides, proto, data_hash)
+        validity(st, cfg, used, proto, data_hash)
     ref = None                        # the ids preds_test.csv must cover
     if base: ref = bdir / "preds_test.csv"
     elif cfg.data.get("sample_submission") and (ROOT / cfg.data.sample_submission).exists(): ref = ROOT / cfg.data.sample_submission
@@ -519,6 +525,10 @@ def seed_gap_line(gaps, noise) -> str:
     return (f"; measured local seed gaps: median {med:.5f} of {len(gaps)}, largest {top[0]:.5f} ({top[1]} vs {top[2]})"
             + (": the median is above local_noise, raise it" if med > noise else
                ": only the largest is above local_noise, so that recipe is noisier than the rest" if top[0] > noise else ""))
+
+def selects_inputs(o: str) -> bool:
+    """An override that picks a run's protocol or data, as opposed to a script's own setting."""
+    k = override_key(o); return k in ("protocol", "data") or k.startswith("data.")
 
 def override_key(o: str) -> str:
     """The config key an override sets: `+model.alpha=10` -> `model.alpha`."""
@@ -983,9 +993,12 @@ def cmd__supervise(a):
 
 def start(rid, rdir, L, r):
     attempt = (r.get("attempts") or 0) + 1
-    # every run gets all the cores; when runs overlap the OS shares them, and passive waiting keeps OpenMP threads
-    # (HistGradientBoosting, LightGBM, XGBoost) from spinning on cores the others need. Set it yourself to override.
-    env = {"OMP_WAIT_POLICY": "passive", **{k: v for k, v in os.environ.items() if k != "RESEARCH_RESUME"}}
+    # each run gets its share of the cores, cores / max_concurrent_runs: OpenMP libraries (HistGradientBoosting, LightGBM,
+    # XGBoost, torch) obey OMP_NUM_THREADS; others take RESEARCH_THREADS as their n_jobs / thread_count. Passive waiting
+    # keeps idle OpenMP threads off the cores. Set any of these yourself to override.
+    n = str(max(1, (os.cpu_count() or 1) // max(1, int(project().get("max_concurrent_runs", 1)))))
+    env = {"OMP_WAIT_POLICY": "passive", "OMP_NUM_THREADS": n, "MKL_NUM_THREADS": n, "OPENBLAS_NUM_THREADS": n,
+           "RESEARCH_THREADS": n, **{k: v for k, v in os.environ.items() if k != "RESEARCH_RESUME"}}
     env.update(L["env"], RESEARCH_ATTEMPT=str(attempt), **({"RESEARCH_RESUME": "1"} if attempt > 1 else {}))
     done0 = read_progress(rdir).get("done") or 0
     with open(rdir / "log.txt", "a" if attempt > 1 else "w") as log:
@@ -1304,10 +1317,11 @@ def cmd_submit(a):
     sub = submission_file(st, v["run"], v["protocol"], out, built=bool(a.file))
     ch = content_hash(sub)
     dup = next((s for s in st.submissions if s.get("content_hash") == ch and not s.get("withdrawn") and not s.get("failed")), None)
-    if dup and not a.again:
-        fail(f"{out.name} has the same predictions as the submission of {dup['v']} at {dup['t'][:16]}; "
-             "pass --again if a duplicate is intended (e.g. a replicate)")
-    if a.check: print(f"OK: {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out} passes all submission checks"); return
+    same = dup and f"same predictions as the submission of {dup['v']} at {dup['t'][:16]}"
+    if a.check:                       # a check uploads nothing: a duplicate is worth knowing, not a refusal
+        print(f"OK: {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out} passes all submission checks"
+              + (f" ({same}; a real submit needs --again)" if dup and not a.again else "")); return
+    if dup and not a.again: fail(f"{out.name} has the {same}; pass --again if a duplicate is intended (e.g. a replicate)")
     ev = append("submit", None, v=v["id"], file=str(out.relative_to(ROOT)) if out.is_relative_to(ROOT) else str(out),
                 content_hash=ch, assignment=asg["id"], via=via, **({"not_before": not_before} if not_before else {}))
     if via == "manual":
@@ -2016,8 +2030,9 @@ def cmd__stop_hook(a):
         last = mark.stat().st_mtime if mark.exists() else 0
         if os.environ.get("RESEARCH_UNATTENDED") and time.time() - last > 300:
             mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()
-            print(json.dumps({"decision": "block", "reason": msg + " A target budget means use the time: keep going (another "
-                              "idea, a seed or blend check, preparing the final). If nothing useful is left, say why and stop again."}),
+            print(json.dumps({"decision": "block", "reason": msg + " A target budget means use the time. If everything left "
+                              "ties within noise, change direction: a new view of the data, a new model family, an objective, or "
+                              "an outside review by a fresh agent. If nothing useful is left even so, say why and stop again."}),
                   file=sys.__stdout__)
         else:
             print(json.dumps({"systemMessage": msg}), file=sys.__stdout__)
