@@ -14,8 +14,6 @@ ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "research" / "log.jsonl"
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"          # no 0 O 1 I L U
 AXES = ["data", "model", "target/loss", "tuning", "ensemble", "postprocess", "validation"]
-REVIEW_IDEAS = 4                                      # ideas an outside review must log to lift a stall
-CITATION = re.compile(r"https?://\S+|arxiv(?:\.org/abs/|:\s?)\d{4}\.\d{4,5}|\b10\.\d{4,9}/\S+", re.I)
 VERDICTS = ["supported", "unsupported", "mixed", "skip"]
 PROTECTED = {"metrics", "score", "comparison"}        # amend can never change these (the CLI computed them)
 RETRACTABLE = {"note", "promote", "withdraw", "verdict", "score", "final", "invalidate"}   # `amend ID --retract` undoes these
@@ -183,26 +181,25 @@ class State:
 
     def stall(self, k: int, by=None):
         """(streak, began) for agent `by` (everyone's when None). streak = compared experiments the agent closed since
-        the later of the last promotion (anyone's) and the last outside review of its own that lifted a stall; began =
-        when its current stall started (None if not stalled). Each agent counts its own: with several agents a
-        team-wide count fills several times as fast. A stall is lifted by >= REVIEW_IDEAS ideas the agent logs with
-        origin `review` after it began, at least one citing a URL, arXiv id or DOI."""
+        the later of the last promotion (anyone's) and the last lift of its own stall; began = when its current stall
+        started (None if not stalled). Each agent counts its own: with several agents a team-wide count fills several
+        times as fast. A stall is lifted by a new direction, not by more ideas: the first experiment the agent closes after
+        the stall began that holds a succeeded run the agent marked `--new` (recorded as `move: new`)."""
         live = self.promotions
         if len(live) <= 1: return [], None          # draft phase: the draft rule governs, not stagnation
         mine = lambda x, key: by is None or x.get(key) == by
-        closed = sorted((e for e in self.experiments.values() if e.get("closed") and e.get("compare") and mine(e, "closed_by")),
+        closed = sorted((e for e in self.experiments.values() if e.get("closed") and mine(e, "closed_by")),
                         key=lambda e: e["closed_i"])
-        reviews = sorted((q for q in self.questions.values() if q.get("origin") == "review" and mine(q, "by")), key=lambda q: q["_i"])
+        new_move = lambda e: any(self.runs.get(r, {}).get("move") == "new" and self.runs[r].get("status") == "succeeded"
+                                 for r in e["runs"])
         since = live[-1]["_i"]
         while True:
-            streak = [e for e in closed if e["closed_i"] > since]
+            streak = [e for e in closed if e["closed_i"] > since and e.get("compare")]
             if len(streak) < k: return streak, None
-            began = streak[k - 1]; n = 0; cited = False; lifted = None
-            for q in (q for q in reviews if q["_i"] > began["closed_i"]):
-                n += 1; cited = cited or bool(CITATION.search(q.get("source") or ""))
-                if n >= REVIEW_IDEAS and cited: lifted = q["_i"]; break
-            if lifted is None: return streak, began["closed"]
-            since = lifted
+            began = streak[k - 1]
+            lift = next((e for e in closed if e["closed_i"] > began["closed_i"] and new_move(e)), None)
+            if lift is None: return streak, began["closed"]
+            since = lift["closed_i"]
 
     def retest_candidates(self):
         """Rejected ideas whose verdict predates a promotion on another axis (parameter axes excluded)."""

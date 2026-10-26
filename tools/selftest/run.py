@@ -115,6 +115,9 @@ def main():
                            text=True, env=env)
         return p.returncode, p.stdout + p.stderr
     def git(*args): subprocess.run(["git", *args], cwd=repo, capture_output=True)
+    def review():                            # the brief, then the record file it points to for step 2
+        rc, out = rs("handoff", "--review"); m = re.search(r"(artifacts/review/record_\S+\.md)", out)
+        return rc, out + ("\n" + (repo / m.group(1)).read_text() if m else "")
     def ids(out, prefix): return re.findall(rf"\b{prefix}-[2-9A-Z]{{6}}\b", out)
     def minted(out): return (re.findall(r"minted (V-[2-9A-Z]{6})", out) or [None])[0]   # close also names the compared one
     def field(i, key):                       # one stored field of an entity, from `show --raw`
@@ -262,29 +265,38 @@ def main():
     rc, out = rs("promote", vx, stdin="Try it.")
     check("exploratory (no declared comparison) cannot promote", rc != 0 and "comparison" in out, out)
 
-    # --- stall review on `new E`: lifted by an outside review, after which the count restarts
+    # --- the stall gate: while stalled, refinements of the best wait; a new move lifts it, review ideas don't
     experiment(qt1, ["model=hgb", "model.max_iter=20"], "unsupported", compare=vh, changed=False)
     experiment(qt2, ["model=hgb", "model.max_iter=10"], "unsupported", compare=vh, changed=False)
-    rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: `new E` refuses until an outside review", rc != 0 and "handoff --review" in out, out)
+    rc, out = rs("new", "E", qtrend, "--compare", vh); etr = (ids(out, "E") or ["E-NONEXX"])[0]
+    check("stalled: `new E` opens, with a note on the rule", rc == 0 and "only runs marked `--new`" in out, out)
+    rc, out = rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
+    check("stalled: `run` refuses a run not marked --new",
+          rc != 0 and "only runs marked `--new`" in out, out)
     qo = ids(rs("ideas", stdin="validation | Another agent's idea\n", agent="other/codex")[1], "Q")[0]   # an axis the checks below don't read
     rc, out = rs("new", "E", qo, "--compare", vh, agent="other/codex"); eo = (ids(out, "E") or ["E-NONEXX"])[0]
+    rc, out = rs("run", eo, "--", "model=hgb", "model.max_iter=15", agent="other/codex")
     check("... but each agent counts its own comparisons: another agent isn't stalled", rc == 0, out)
     rs("close", eo, "--verdict", "skip", stdin="Self-test: another agent's experiment.", agent="other/codex")
-    rc, out = rs("handoff", "--review")
-    check("handoff --review renders the review material", rc == 0 and vh in out and "## Recent verdicts" in out, out)
-    rs("ideas", "--origin", "review", stdin="model | Try a random forest | intuition\n"
-                                            "ensemble | Average boosted trees and kNN | own analysis\n")
-    rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: review ideas without a citation are not enough", rc != 0 and "handoff --review" in out, out)
-    rs("ideas", "--origin", "review", stdin="target/loss | Use an absolute-error loss for the shifted scale | https://example.org/writeup\n")
-    rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: three review ideas are not enough", rc != 0 and "handoff --review" in out, out)
-    rs("ideas", "--origin", "review", stdin="data | Add a recency weight | own analysis\n")
-    rc, out = rs("new", "E", qtrend, "--compare", vh)
-    check("stalled: four review ideas, one cited, lift the gate", rc == 0, out)
-    etr = ids(out, "E")[0]
-    rc, st = rs("status"); check("the stall count restarts after the review", "stagnation  0/2" in st, st)
+    rc, out = review()
+    check("handoff --review renders the review material: a blind brief, the record in a file for step 2",
+          rc == 0 and "STEP 1, blind" in out.split("# The search record")[0] and vh in out and "## Recent verdicts" in out, out)
+    rs("ideas", "--origin", "review", stdin="model | Try a random forest | https://example.org/rf\n"
+       "ensemble | Average boosted trees and kNN | own analysis\ntarget/loss | An absolute-error loss | own analysis\n"
+       "data | Add a recency weight | own analysis\n")
+    rc, out = rs("run", etr, "--", "model=hgb", "+model.loss=absolute_error")
+    check("stalled: review ideas alone don't lift it", rc != 0 and "only runs marked `--new`" in out, out)
+    qnew = ids(rs("ideas", stdin="model | A linear model as a new direction\n")[1], "Q")[0]
+    enew = (ids(rs("new", "E", qnew, "--compare", vh)[1], "E") or ["E-NONEXX"])[0]
+    rc, out = rs("run", enew, "--", "model=linear", "+model.alpha=3")
+    check("stalled: an unmarked run is refused even when it is in fact new (the label is the agent's)",
+          rc != 0 and "only runs marked `--new`" in out, out)
+    rc, out = rs("run", enew, "--new", "--", "model=linear", "+model.alpha=3")
+    rn = (ids(out, "R") or ["R-NONEXX"])[0]
+    check("stalled: a run marked --new runs, recorded as a new move", rc == 0 and field(rn, "move") == "new", out)
+    rs("close", enew, "--verdict", "unsupported", stdin="Self-test: the new direction loses.")
+    rc, st = rs("status"); check("closing an experiment with a new move lifts the stall, whatever its verdict",
+                                 "stagnation  0/2" in st and "stalled" not in st, st)
     rs("ideas", stdin="data | Older data idea\n"); rs("ideas", stdin="data | Newer data idea\n")
     rc, st = rs("status"); nxt = next((l for l in st.splitlines() if l.startswith("next open")), "")
     check("next open prefers the newest question", "Newer data idea" in nxt, st)
@@ -302,7 +314,7 @@ def main():
     setting("primary_protocol", "proto-001")
     rc, out = rs("promote", vt, stdin="Target/loss change beats the best.")
     promoted = rc == 0; check("target/loss win promotes", promoted, out)
-    rc, out = rs("handoff", "--review")
+    rc, out = review()
     retest = out.split("## Rejected ideas whose conditions changed since")[-1].split("\n## ")[0]
     check("the review lists the kNN loser for a retest", promoted and qk in retest, out)
     check("the review's retest list excludes tuning", qt1 not in retest and qt2 not in retest, out)
@@ -866,9 +878,14 @@ def main():
     check("an invalidation can be undone", rc == 0 and not any(vq in l for l in rs("status")[1].splitlines() if l.startswith("suspect")), out)
     vev = (re.findall(r"\((ev-[2-9A-Z]{8})\)", rs("verdict", qk, "--value", "supported", stdin="A verdict given by mistake.")[1]) or ["ev-NONEXXXX"])[0]
     rs("amend", vev, "--retract", stdin="Wrong question.")
-    check("a retracted verdict leaves the review brief", "given by mistake" not in rs("handoff", "--review")[1])
+    check("a retracted verdict leaves the review brief", "given by mistake" not in review()[1])
     rc, out = rs("final", vp, vt)
     check("final refuses more nominations than the contest takes", rc != 0 and "takes 1" in out, out)
+    rc, out = rs("final", vh)
+    check("final refuses a pick locally worse than the best whose public score doesn't beat it beyond public_noise",
+          rc != 0 and "a choice on noise" in out and f"vs the best {vt}" in out, out)
+    rc, out = rs("final", vt)
+    check("final takes the best", rc == 0 and f"final nominations: {vt}" in out, out)
     rc, st = rs("status")
     check("status lists your open experiments", re.search(r"(?m)^open +\d+ experiment", st) is not None, st)
     rc, out = rs("new", "E", qv)

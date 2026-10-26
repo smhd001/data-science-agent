@@ -237,13 +237,8 @@ def cmd_new(a):
         return
     q = st.questions.get(a.question) or unknown(st, "question", a.question)
     if a.compare and a.compare not in st.solutions: fail(f"unknown solution {a.compare}")
-    # the stall gate lives exactly where the next experiment is chosen
-    streak, began = st.stall(project().get("stagnation_k", 6), agent())
-    if began:
-        fail(f"stalled: {len(streak)} comparisons without a promotion (stall began {began[5:16]}). Run an outside review: "
-             "`python tools/research.py handoff --review` prints the material; hand it to the investigate subagent (critique the "
-             f"approach, search how others solved similar problems), then log at least {rlog.REVIEW_IDEAS} of its ideas with "
-             "`ideas --origin review`, one citing a URL, arXiv id or DOI")
+    _, began = st.stall(project().get("stagnation_k", 6), agent())
+    if began and not endgame(st): print(f"note: {STALL_RULE}")
     eid = new_id("E")
     append("experiment", eid, q=q["id"], compare=a.compare)
     print(f"{eid} tests {q['id']} [{q['axis']}]" + (f", compared against {a.compare}" if a.compare else " (exploratory)")); ident(eid)
@@ -479,6 +474,10 @@ def queue_run(st, e, a, overrides, script, like) -> str:
     if base: ref = bdir / "preds_test.csv"
     elif cfg.data.get("sample_submission") and (ROOT / cfg.data.sample_submission).exists(): ref = ROOT / cfg.data.sample_submission
 
+    model = None if script is not None else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
+    shash = hashlib.sha256(script.encode()).hexdigest()[:12] if script is not None else None
+    move = "new" if a.new else "refine"            # the agent's own label: a new direction or a refinement of the best
+    if move == "refine" and st.stall(project().get("stagnation_k", 6), agent())[1] and not endgame(st): fail(STALL_RULE)
     rid = new_id("R"); rdir = RUNS / rid; snap = rdir / "snapshot"
     shutil.copytree(ROOT / "src", snap / "src", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(ROOT / "configs", snap / "configs")
@@ -488,7 +487,6 @@ def queue_run(st, e, a, overrides, script, like) -> str:
         shown = "python script.py" + "".join(" " + x for x in params) + f"  (saved in {rid})"
     else:
         cmd = [sys.executable, "-m", f"{pkg()}.train", *overrides]; shown = f"python -m {pkg()}.train " + " ".join(overrides)
-    model = None if script is not None else next((o.split("=", 1)[1] for o in overrides if o.startswith("model=")), default_choice("model"))
     launch = {"cmd": cmd, "protocol": proto, "ref_ids": str(ref) if ref else None, "base_dir": str(bdir) if bdir else None,
               "data_files": None if base else list(cfg.data.get("files", [])),
               "env": {"RESEARCH_RUN_ID": rid, "RESEARCH_RUN_DIR": str(rdir), "PYTHONPATH": str(snap / "src"),
@@ -499,10 +497,21 @@ def queue_run(st, e, a, overrides, script, like) -> str:
     append("run_queued", rid, e=e["id"], command=shown, overrides=overrides,
            code={"commit": git("rev-parse", "HEAD").strip()[:12], "tree": hash_tree(ROOT / "src", ROOT / "configs")},
            protocol=proto["id"], protocol_hash=proto["hash"], data_hash=data_hash, host=socket.gethostname(),
-           model=model, timeout_min=a.timeout, **({"base": base["id"], "bases": [b["id"] for b in bases]} if base else {}),
-           **({"script_hash": hashlib.sha256(script.encode()).hexdigest()[:12]} if script is not None else {}),
+           model=model, timeout_min=a.timeout, move=move, **({"base": base["id"], "bases": [b["id"] for b in bases]} if base else {}),
+           **({"script_hash": shash} if script is not None else {}),
            **({"like": like["id"]} if like else {}))
     return rid
+
+STALL_RULE = ("stalled: only runs marked `--new` run until an experiment with one closes. Mark a run `--new` when it is a "
+              "new direction, not derived from the best solution: a new view of the data, model family, objective or "
+              "ensemble member. Tuning, seeds, re-weighting and variants of the best are refinements. `handoff --review`, "
+              "handed to a fresh agent, can suggest new directions")
+
+def endgame(st) -> bool:
+    """The last fifth of the agent's assignment: final selection may refine freely."""
+    a = st.active_assignment(agent()); left = minutes_left(a)
+    if left is None or not a.get("t"): return False
+    return left <= 0.2 * (parse_t(a["until"]) - parse_t(a["t"])).total_seconds() / 60
 
 def seed_gaps(st, pid):
     """Measured noise under protocol pid: the score gap between a run and its `--like` variant that differs only in
@@ -1402,7 +1411,17 @@ def cmd_final(a):
     for v in a.solutions:
         if v not in st.solutions: fail(f"unknown solution {v}")
     if n and len(a.solutions) > n: fail(f"the contest takes {n} final selection(s); you named {len(a.solutions)}")
+    p = project(); b = st.best(); lines = []
+    for i, vid in enumerate(a.solutions):           # each nominee against the record's best, with both judges' noise
+        if not b or vid == b: continue
+        (lo, ld), (po, pd) = judge(st, st.solutions[vid], st.solutions[b], p)
+        lines.append(f"  {vid} vs the best {b}: local {lo} ({ld}); public {po} ({pd})")
+        if i == 0 and lo == "lose" and po != "win":   # the main pick; a second pick may hedge
+            fail(f"{vid} is locally worse than the best {b} beyond local_noise, and its public score doesn't beat it beyond "
+                 f"public_noise: a choice on noise.\n" + lines[-1] + "\nNominate the best, a local tie, or one whose public "
+                 "gain exceeds public_noise")
     ev = append("final", None, vs=a.solutions); print("final nominations: " + " ".join(a.solutions) + f" ({ev['id']})")
+    if lines: print("\n".join(lines))
 
 
 # --------------------------------------------------------------------- corrections
@@ -1511,8 +1530,9 @@ def cmd_status(a):
     nxt = next_candidate(st)
     if nxt: print(f"next open   {nxt}")
     k = p.get("stagnation_k", 6); streak, began = st.stall(k, agent())
-    print(f"stagnation  {len(streak)}/{k} comparisons since the last promotion or review"
-          + ("  -> stalled: run `handoff --review` and an outside review (see `new E`)" if began else ""))
+    print(f"stagnation  {len(streak)}/{k} comparisons since the last promotion or new direction"
+          + ("  -> stalled: only `run --new` until one closes" + (" (last fifth: refinements allowed)" if endgame(st) else "")
+             + "; `handoff --review` for ideas" if began else ""))
     if st.submissions: print(f"agreement   {agreement_line(st)}")
     ql = quota_line(st, c)
     if ql: print(f"quota       {ql}")
@@ -1907,20 +1927,36 @@ def sec_open(st):
     return ["## Open questions (newest first)"] + ([f"- {q['id']} [{q['axis']}] {q['text'][:110]}" for q in qs] or ["none"]) + [""]
 
 def review_brief(st, p):
-    """`handoff --review`: material for an outside review of the search; hand it to the investigate subagent."""
-    out = ["# Review brief", "",
-           "You are reviewing a machine-learning contest search with fresh eyes. Critique the current approach: what does "
-           "it assume, what has not been tried, which rejected ideas deserve another look. Then search how others solved "
-           "similar problems, within the contest's rules on outside material (some forbid looking up the data's origin or "
-           "solutions to it). Return new ideas, one per line, as `axis | question | source` (axis one of "
-           + ", ".join(AXES) + "); give a URL, arXiv id or DOI as the source of any idea from outside.", ""]
-    out += sec_task() + sec_best(st) + sec_judge(p) + sec_search(st, p) + sec_verdicts(st)
-    out += ["## Rejected ideas whose conditions changed since"]
+    """`handoff --review`: a brief for an outside review by a fresh agent. Blind first: the task, the data and the rules,
+    with the search record in a file read only in step 2, so the reviewer looks at the data before the incumbent's
+    framing. It reports signals with evidence, not verdicts from a quick test (tested on a stall: reviewers that judged
+    by their own quick test dropped the direction that mattered; told not to, they ranked it first)."""
+    rec = ROOT / "artifacts" / "review" / f"record_{now():%Y%m%dT%H%M%S}.md"; rec.parent.mkdir(parents=True, exist_ok=True)
+    body = sec_best(st) + sec_judge(p) + sec_search(st, p) + sec_verdicts(st)
+    body += ["## Rejected ideas whose conditions changed since"]
     for qid in st.retest_candidates() or []:
         q = st.questions[qid]; v = q["verdicts"][-1]
-        out.append(f"- {qid} [{q['axis']}] {q['text'][:110]} (rejected {v['t'][:10]}: {v.get('reason', '')[:120]})")
-    if not st.retest_candidates(): out.append("none")
-    print("\n".join(out + [""] + sec_findings(st) + sec_open(st)).rstrip())
+        body.append(f"- {qid} [{q['axis']}] {q['text'][:110]} (rejected {v['t'][:10]}: {v.get('reason', '')[:120]})")
+    if not st.retest_candidates(): body.append("none")
+    rec.write_text("\n".join(["# The search record"] + body + [""] + sec_findings(st) + sec_open(st)).rstrip() + "\n")
+    out = ["# Review brief", "",
+           "You are a fresh reviewer of a machine-learning contest search. Work in two steps.",
+           "STEP 1, blind: from the task, the data and the rules below only (do not open the record yet), study the data "
+           "and write down the directions you would pursue. Report every pattern you find that relates to the target, with "
+           "its evidence, even when your quick test of it shows no gain: you have minutes and the search has hours, and a "
+           "quick test often uses the wrong form, too little data or too few rounds. Never drop a direction for a null quick "
+           "test; say how you tested it and what a full test should look like.",
+           f"STEP 2: read the search record, {rec.relative_to(ROOT)}. Drop a direction only if the record tried it in that "
+           "form. Bring back an idea the record rejected only when something changed since that bears on why it failed "
+           "(e.g. it lacked a signal that a new data view now supplies, or a fixed bug spoiled its test): name the change "
+           "and the reason it removes. The record lists candidates under 'Rejected ideas whose conditions changed since'; "
+           "most won't qualify.",
+           "Stay within the contest's rules on outside material (some forbid looking up the data's origin or solutions to "
+           "it); papers and documentation on methods are fine. Write nothing into the repository but a scratch folder.",
+           "Return directions one per line as `axis | direction | evidence or source` (axis one of " + ", ".join(AXES) +
+           "), new directions first; give a URL, arXiv id or DOI for any idea from outside.", ""]
+    out += sec_task() + ["## Data", f"{ROOT / 'data' / 'raw'} (read only)", ""]
+    print("\n".join(out).rstrip())
 
 def cmd_handoff(a):
     """Everything a new session or another agent needs to take over, derived from the log (--review: the material
@@ -2025,7 +2061,7 @@ def cmd__stop_hook(a):
         live = [r for r in st.runs.values() if r["status"] in LIVE and r.get("by") == me]
         msg = (f"Stopped with {left:.0f} min left on {asg['id']} (target budget): {n_open} open question(s)"
                + (f"; next open {nxt}" if nxt else "") + (f"; {len(live)} run(s) still queued or running" if live else "")
-               + ("; stalled: run `handoff --review` for an outside review" if began else "") + ".")
+               + ("; stalled: only `run --new` until one closes (`handoff --review` for ideas)" if began else "") + ".")
         mark = RUNS.parent / ".stop_hook" / re.sub(r"\W", "_", me)
         last = mark.stat().st_mtime if mark.exists() else 0
         if os.environ.get("RESEARCH_UNATTENDED") and time.time() - last > 300:
@@ -2121,6 +2157,7 @@ def main():
     x.add_argument("--base", metavar="R-ID[,R-ID...]", help="post-process (or combine) these runs' predictions (with --script; the CLI scores the result)")
     x.add_argument("--like", metavar="R-ID", help="a variant of this run: its command, script and inputs, with your overrides on top")
     x.add_argument("--sweep", action="append", metavar="KEY=V1,V2,...", help="one run per value (every combination over several --sweep)")
+    x.add_argument("--new", action="store_true", help="a new direction, not derived from the best (data view, model family, objective, member)")
     x.add_argument("--resume", metavar="R-ID", help="start a failed, stopped or timed-out run again in its folder (RESEARCH_RESUME=1)")
     x.add_argument("--timeout", type=float, metavar="MIN", help="stop the run if it runs longer than MIN minutes")
     x.add_argument("--wait", action="store_true", help=f"then wait for it, as `wait` does (up to {WAIT_MIN} min)")

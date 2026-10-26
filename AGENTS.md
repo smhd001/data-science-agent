@@ -25,9 +25,13 @@ invalidation.
 - Prefer the axis touched least recently.
 - A sweep over a setting is one question with several runs, not a question per value:
   `run E-… --like R-… --sweep model.learning_rate=0.01,0.03,0.1` (repeat `--sweep` for every combination).
-- When `new E` reports a stall (your own comparisons since the last promotion), run an outside review: `handoff --review` prints the material (best recipe, recent
-  verdicts, rejected ideas whose conditions changed). Hand it to `investigate`, then log at least four of its ideas with
-  `ideas --origin review`, one citing a URL, arXiv id or DOI.
+- A stall (your own comparisons since the last promotion reach `stagnation_k`) is lifted by a new direction, not by
+  more ideas. While stalled, `run` refuses runs not marked `--new`; mark a run `--new` when it is a new direction, not
+  derived from the best solution: a new view of the data, model family, objective or ensemble member. Tuning, seeds,
+  re-weighting and variants of the best are refinements. The stall lifts when an experiment with a `--new` run that
+  succeeded closes, whatever its verdict. For ideas, `handoff --review` prints a brief for an outside review: hand it
+  to a new agent each time (never a reused helper) and log what it proposes with `ideas --origin review`. The last
+  fifth of an assignment is exempt, for final selection.
 - Act on findings. A validity finding or a data verdict should become a question on the axis it implies.
 
 ## Judging results
@@ -133,7 +137,10 @@ the file (scheduled for the next free slot) for an uploader agent (`uploader-pro
 `collect --wait MIN` records results; while `artifacts/submit_queue/STOP` exists the uploader uploads nothing.
 `submit` refuses predictions identical to an earlier submission unless `--again`.
 Name your pick with `final V-…` once you have submitted, and again whenever it changes: a session can end without
-warning (a usage limit, a crash), and the record should still say what you would choose.
+warning (a usage limit, a crash), and the record should still say what you would choose. `final` shows each pick
+against the best and refuses one that is locally worse beyond `local_noise` unless its public score wins beyond
+`public_noise`. Among ties, prefer the candidate with more evidence (more seeds, steadier folds); uploads spent
+separating near-equal candidates only measure the public split's noise.
 When no agent can upload any more, the user runs `best`: the finished run with the best local score under the primary
 protocol, judged or not, written as a checked submission file to upload by hand.
 A `target` budget means use the time; a `cap` means stop when done. `close` shows the time left and the
@@ -156,7 +163,7 @@ gains come from such changes, and only an agent still working finds them.
 | --- | --- |
 | `status [--full]`, `show ID [--raw]`, `recipe [V-…\|R-…]`, `handoff [--review]`, `search terms`, `submissions [V-…] [--since 3h]`, `timeline [--since 2h] [--by AGENT]`, `report` | read |
 | `ideas`, `new E Q-… [--compare V-…]`, `verdict Q-… --value …` | questions and experiments |
-| `run E-… -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
+| `run E-… [--new] -- model=hgb model.max_iter=300`, `run E-… --script`, `run E-… --base R-…[,R-…] --script`, `run E-… --like R-… [--sweep key=a,b]` | run (stdin script) |
 | `wait [R-…] [--timeout MIN]`, `stop R-…`, `run --resume R-…` | runs in the background |
 | `close E-… --verdict … [--mint]`, `promote V-…` | conclude |
 | `submit V-… [--check] [--again]`, `collect [--wait MIN]`, `withdraw V-…`, `score V-… --public x [--fix]`, `final V-…`, `uploader-prompt`, `best [--file F]` | contest |
