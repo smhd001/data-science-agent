@@ -52,14 +52,12 @@ The template includes configurable data loading, feature building, model trainin
 
 Research events are recorded in `research/log.jsonl`. Treat the CLI as the interface to that record: use commands such as `status`, `report`, and `handoff` rather than editing the log by hand. See `AGENTS.md` for the detailed working conventions.
 
+## Working with the agent
+
+Treat each contest task as a distinct assignment. At the start, capture the user's task and any stated time or submission limits with the research CLI; do not invent a budget or submission allowance. If the assignment changes, record the new instructions as a new assignment.
+
+At the start of each session, and after a handoff or context compaction, check `status` before acting. Use `handoff` when another agent needs to take over. Explore testable ideas, run and compare experiments, and close each experiment with its outcome. Promote or submit only according to the contest rules and the evidence recorded for the assignment. Keep the research log as the source of truth; do not edit it by hand.
+
 ## Benchmarking
 
 Benchmarking is important for measuring how well the harness supports contest work and for making improvements based on evidence. I plan to add a reproducible benchmark suite and results here as soon as I have time to do it properly.
-
-## Repository layout
-
-- `ml-contest-template/` — the main, runnable agent harness and contest template.
-- `analysis/` — analysis, audit reports, and contest/agent evaluation material created during development.
-- `torbin/` — earlier and alternative versions explored while developing the template.
-
-The sibling folders are supporting development material; start with `ml-contest-template/` when setting up or using the project.
