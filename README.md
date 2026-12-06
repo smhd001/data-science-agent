@@ -1,16 +1,65 @@
-# ML contest project
+# ML Contest Template
+
+`ml-contest-template/` is the main project in this repository. It is an agent harness for data scientists solving data science competitions by working with an AI agent. The harness gives the agent a structured workflow for exploring ideas, running experiments, comparing results, and preparing submissions, while keeping an auditable record of the work.
+
+The template is designed for one contest task per project. Customize the data, features, model, and evaluation configuration for a contest, then work with an agent through the research CLI and launcher.
+
+## Getting started
+
+From this directory, create an environment and install the project:
 
 ```bash
-uv venv && uv pip install -e .            # or: python -m venv .venv && pip install -e .
-python tools/research.py selftest          # ~4 minutes; must pass before anything else
-./launch.sh                                # attended session;  ./launch.sh unattended  for overnight work
-./launch.sh attended codex --worktree b    # a second agent (Codex) in ../<repo>-b: own code branch, shared record
-./launch.sh unattended claude --prompt task.txt > claude.jsonl   # headless, e.g. started by a script
+uv venv
+uv pip install -e .
 ```
 
-The bootstrap and resume prompts are in the framework specification. `ml_project` is a placeholder
-package name — rename `src/ml_project/`, the `_target_` lines in `configs/model/` and `configs/features/` and `pyproject.toml` once, then
-run the self-test again.
+Or, with `venv` and `pip`:
 
-Everything the agent records lives in `research/log.jsonl`; read it with `python tools/research.py status`
-or `report`, never by hand.
+```bash
+python -m venv .venv
+pip install -e .
+```
+
+Run the framework self-test before starting work:
+
+```bash
+python tools/research.py selftest
+```
+
+Start an interactive agent session:
+
+```bash
+./launch.sh
+```
+
+The launcher defaults to an attended Claude Code session. It also supports Codex and unattended runs; for example:
+
+```bash
+./launch.sh attended codex
+./launch.sh unattended claude --prompt task.txt
+```
+
+See `./launch.sh` for the available options, including running a second agent in a separate worktree.
+
+## Working on a contest
+
+1. Set the contest brief, rules, data notes, and evaluation settings in `research/project.md` and `configs/`.
+2. Add contest-specific data preparation and features where needed.
+3. Start the agent and use `python tools/research.py status` to see the current research state.
+4. Record ideas, run experiments, compare candidates, and promote or submit a solution with the research CLI.
+
+The template includes configurable data loading, feature building, model training, validation protocols, metrics, and submission handling. The starter model and feature configurations are in `configs/`; the implementation is under `src/ml_project/`. `ml_project` is a placeholder package name—if you rename it, update the corresponding config targets and `pyproject.toml`, then rerun the self-test.
+
+Research events are recorded in `research/log.jsonl`. Treat the CLI as the interface to that record: use commands such as `status`, `report`, and `handoff` rather than editing the log by hand. See `AGENTS.md` for the detailed working conventions.
+
+## Benchmarking
+
+Benchmarking is important for measuring how well the harness supports contest work and for making improvements based on evidence. I plan to add a reproducible benchmark suite and results here as soon as I have time to do it properly.
+
+## Repository layout
+
+- `ml-contest-template/` — the main, runnable agent harness and contest template.
+- `analysis/` — analysis, audit reports, and contest/agent evaluation material created during development.
+- `torbin/` — earlier and alternative versions explored while developing the template.
+
+The sibling folders are supporting development material; start with `ml-contest-template/` when setting up or using the project.
